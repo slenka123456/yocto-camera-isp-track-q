@@ -1,5 +1,7 @@
 #include <libcamera/camera.h>
 #include <libcamera/camera_manager.h>
+#include <libcamera/control_ids.h>
+#include <libcamera/controls.h>
 #include <libcamera/framebuffer.h>
 #include <libcamera/framebuffer_allocator.h>
 #include <libcamera/formats.h>
@@ -797,6 +799,36 @@ static void dumpCameraControls(const ControlInfoMap &controls)
     std::cout << "Total advertised controls: " << controls.size() << "\n\n";
 }
 
+/*
+ * Configure only controls advertised by this camera. The QEMU virtual
+ * pipeline reports FrameDurationLimits in the range 16666..33333 us.
+ * Requesting {33333, 33333} selects a 30 FPS frame duration.
+ * Other controls (AE/AWB/exposure/gain/brightness/contrast) are deliberately
+ * not set unless a future camera advertises them and their semantics are
+ * handled explicitly.
+ */
+static bool configureCameraControls(const std::shared_ptr<Camera> &camera,
+                                    ControlList &startControls)
+{
+    if (!camera)
+        return false;
+
+    const ControlInfoMap &supported = camera->controls();
+    const auto frameDuration = supported.find(&controls::FrameDurationLimits);
+    if (frameDuration == supported.end()) {
+        std::cout << "FrameDurationLimits: unsupported; keeping camera default\n";
+        return true;
+    }
+
+    constexpr int64_t kFrameDurationUs = 33333;
+    startControls.set(controls::FrameDurationLimits,
+                      { kFrameDurationUs, kFrameDurationUs });
+    std::cout << "Configured FrameDurationLimits: {"
+              << kFrameDurationUs << ", " << kFrameDurationUs
+              << "} us (approximately 30 FPS)\n";
+    return true;
+}
+
 class Capture
 {
 public:
@@ -940,7 +972,16 @@ private:
         camera_->requestCompleted.connect(
             this, [this](Request *request) { requestComplete(request); });
 
-        if (camera_->start()) {
+        ControlList startControls(camera_->controls());
+        if (!configureCameraControls(camera_, startControls)) {
+            std::cerr << "Camera control configuration failed\n";
+            camera_->requestCompleted.disconnect(this);
+            requests_.clear();
+            allocator.free(stream);
+            return -1;
+        }
+
+        if (camera_->start(&startControls)) {
             std::cerr << "Camera start failed\n";
             camera_->requestCompleted.disconnect(this);
             requests_.clear();
