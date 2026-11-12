@@ -268,11 +268,211 @@ static void applyBlackLevel(std::vector<uint8_t> &bayer, uint8_t blackLevel)
     }
 }
 
+/*
+ * Bilinear demosaicing for an 8-bit RGGB Bayer mosaic.
+ * Output is packed RGB24. At image borders, only in-bounds neighbors
+ * of the required CFA colour are averaged.
+ */
+static uint8_t averageBayerNeighbors(const std::vector<uint8_t> &bayer,
+                                    unsigned int width,
+                                    unsigned int height,
+                                    unsigned int x,
+                                    unsigned int y,
+                                    const int offsets[][2],
+                                    unsigned int count)
+{
+    unsigned int sum = 0;
+    unsigned int samples = 0;
+
+    for (unsigned int i = 0; i < count; ++i) {
+        const int nx = static_cast<int>(x) + offsets[i][0];
+        const int ny = static_cast<int>(y) + offsets[i][1];
+
+        if (nx < 0 || ny < 0 ||
+            nx >= static_cast<int>(width) ||
+            ny >= static_cast<int>(height))
+            continue;
+
+        sum += bayer[static_cast<size_t>(ny) * width +
+                     static_cast<unsigned int>(nx)];
+        ++samples;
+    }
+
+    return samples
+               ? static_cast<uint8_t>((sum + samples / 2) / samples)
+               : 0;
+}
+
+static bool demosaicRggbBilinear(const std::vector<uint8_t> &bayer,
+                                 unsigned int width,
+                                 unsigned int height,
+                                 uint8_t *rgb,
+                                 size_t rgbStride)
+{
+    if (bayer.size() != static_cast<size_t>(width) * height ||
+        !rgb || width < 2 || height < 2 ||
+        rgbStride < static_cast<size_t>(width) * 3)
+        return false;
+
+    static const int axial[][2] = {
+        { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 }
+    };
+    static const int diagonal[][2] = {
+        { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 }
+    };
+    static const int horizontal[][2] = {
+        { -1, 0 }, { 1, 0 }
+    };
+    static const int vertical[][2] = {
+        { 0, -1 }, { 0, 1 }
+    };
+
+    for (unsigned int y = 0; y < height; ++y) {
+        uint8_t *rgbRow = rgb + static_cast<size_t>(y) * rgbStride;
+
+        for (unsigned int x = 0; x < width; ++x) {
+            const uint8_t center = bayer[static_cast<size_t>(y) * width + x];
+            uint8_t red = 0;
+            uint8_t green = 0;
+            uint8_t blue = 0;
+
+            const bool evenRow = (y & 1U) == 0;
+            const bool evenCol = (x & 1U) == 0;
+
+            if (evenRow && evenCol) {
+                // R site: R is known; G from axial, B from diagonal.
+                red = center;
+                green = averageBayerNeighbors(
+                    bayer, width, height, x, y, axial, 4);
+                blue = averageBayerNeighbors(
+                    bayer, width, height, x, y, diagonal, 4);
+            } else if (!evenRow && !evenCol) {
+                // B site: B is known; G from axial, R from diagonal.
+                blue = center;
+                green = averageBayerNeighbors(
+                    bayer, width, height, x, y, axial, 4);
+                red = averageBayerNeighbors(
+                    bayer, width, height, x, y, diagonal, 4);
+            } else if (evenRow) {
+                // G site on an R row: R horizontal, B vertical.
+                green = center;
+                red = averageBayerNeighbors(
+                    bayer, width, height, x, y, horizontal, 2);
+                blue = averageBayerNeighbors(
+                    bayer, width, height, x, y, vertical, 2);
+            } else {
+                // G site on a B row: B horizontal, R vertical.
+                green = center;
+                blue = averageBayerNeighbors(
+                    bayer, width, height, x, y, horizontal, 2);
+                red = averageBayerNeighbors(
+                    bayer, width, height, x, y, vertical, 2);
+            }
+
+            const size_t offset = static_cast<size_t>(x) * 3;
+            rgbRow[offset + 0] = red;
+            rgbRow[offset + 1] = green;
+            rgbRow[offset + 2] = blue;
+        }
+    }
+
+    return true;
+}
+
+
+/*
+ * Small algorithm self-test using a constant RGB field. This isolates the
+ * Bayer pattern and demosaicing logic from camera input and BLC.
+ */
+static bool runDemosaicSelfTest()
+{
+    constexpr unsigned int testWidth = 8;
+    constexpr unsigned int testHeight = 8;
+    constexpr size_t testRgbStride = testWidth * 3;
+    constexpr uint8_t testRed = 200;
+    constexpr uint8_t testGreen = 100;
+    constexpr uint8_t testBlue = 40;
+
+    std::vector<uint8_t> inputRgb(testRgbStride * testHeight);
+    for (unsigned int y = 0; y < testHeight; ++y) {
+        for (unsigned int x = 0; x < testWidth; ++x) {
+            const size_t p = static_cast<size_t>(y) * testRgbStride + x * 3;
+            inputRgb[p + 0] = testRed;
+            inputRgb[p + 1] = testGreen;
+            inputRgb[p + 2] = testBlue;
+        }
+    }
+
+    std::vector<uint8_t> testBayer;
+    std::vector<uint8_t> outputRgb(testRgbStride * testHeight);
+
+    if (!rgb24ToRggb8(inputRgb.data(), testWidth, testHeight,
+                      testRgbStride, testBayer) ||
+        !demosaicRggbBilinear(testBayer, testWidth, testHeight,
+                              outputRgb.data(), testRgbStride)) {
+        std::cerr << "Demosaic self-test: conversion function failed\n";
+        return false;
+    }
+
+    // Verify the RGGB sampling pattern explicitly at the first 2x2 block.
+    const uint8_t expectedBayer[4] = {
+        testRed, testGreen,
+        testGreen, testBlue
+    };
+    const uint8_t actualBayer[4] = {
+        testBayer[0], testBayer[1],
+        testBayer[testWidth], testBayer[testWidth + 1]
+    };
+
+    for (unsigned int i = 0; i < 4; ++i) {
+        if (actualBayer[i] != expectedBayer[i]) {
+            std::cerr << "Demosaic self-test: RGGB pattern mismatch at "
+                      << i << ", expected "
+                      << static_cast<unsigned int>(expectedBayer[i])
+                      << ", got "
+                      << static_cast<unsigned int>(actualBayer[i]) << '\n';
+            return false;
+        }
+    }
+
+    // Every output pixel, including image borders, should reconstruct the
+    // original constant colour exactly.
+    for (unsigned int y = 0; y < testHeight; ++y) {
+        for (unsigned int x = 0; x < testWidth; ++x) {
+            const size_t p = static_cast<size_t>(y) * testRgbStride + x * 3;
+            if (outputRgb[p] != testRed ||
+                outputRgb[p + 1] != testGreen ||
+                outputRgb[p + 2] != testBlue) {
+                std::cerr << "Demosaic self-test: RGB mismatch at ("
+                          << x << ", " << y << "), got ("
+                          << static_cast<unsigned int>(outputRgb[p]) << ", "
+                          << static_cast<unsigned int>(outputRgb[p + 1]) << ", "
+                          << static_cast<unsigned int>(outputRgb[p + 2])
+                          << "), expected ("
+                          << static_cast<unsigned int>(testRed) << ", "
+                          << static_cast<unsigned int>(testGreen) << ", "
+                          << static_cast<unsigned int>(testBlue) << ")\n";
+                return false;
+            }
+        }
+    }
+
+    std::cout << "Demosaic self-test: PASS (8x8 RGGB, RGB="
+              << static_cast<unsigned int>(testRed) << ","
+              << static_cast<unsigned int>(testGreen) << ","
+              << static_cast<unsigned int>(testBlue)
+              << "; all pixels including borders)\n";
+    return true;
+}
+
 class Capture
 {
 public:
     int run()
     {
+        if (!runDemosaicSelfTest())
+            return -1;
+
         CameraManager manager;
 
         std::cerr << "RUN: starting camera manager\n";
@@ -364,6 +564,8 @@ private:
 
         // Allocate once and reuse for every captured frame.
         std::vector<uint8_t> rgbBuffer(rgbSize);
+
+        std::vector<uint8_t> demosaicedRgbBuffer(rgbSize);
 
         std::vector<uint8_t> bayerBuffer;
         const size_t bayerSize = static_cast<size_t>(width) * height;
@@ -586,6 +788,48 @@ private:
                           << " (" << bayerBuffer.size() << " bytes)\n";
             }
 
+            if (!demosaicRggbBilinear(
+                    bayerBuffer, width, height,
+                    demosaicedRgbBuffer.data(), rgbStride)) {
+                std::cerr << "Frame " << frameCount
+                          << ": bilinear demosaicing failed\n";
+                mapper.unmap();
+                captureError = true;
+                break;
+            }
+
+            if (frameCount == 1) {
+                const char *demosaicPath = "/tmp/isp-frame-demosaic.ppm";
+                std::ofstream demosaicFile(demosaicPath, std::ios::binary);
+
+                if (!demosaicFile) {
+                    std::cerr << "Unable to open demosaiced RGB image: "
+                              << demosaicPath << '\n';
+                    mapper.unmap();
+                    captureError = true;
+                    break;
+                }
+
+                demosaicFile << "P6\n" << width << " " << height
+                             << "\n255\n";
+                demosaicFile.write(
+                    reinterpret_cast<const char *>(demosaicedRgbBuffer.data()),
+                    static_cast<std::streamsize>(demosaicedRgbBuffer.size()));
+                demosaicFile.close();
+
+                if (!demosaicFile) {
+                    std::cerr << "Failed writing demosaiced RGB image: "
+                              << demosaicPath << '\n';
+                    mapper.unmap();
+                    captureError = true;
+                    break;
+                }
+
+                std::cout << "Saved bilinear demosaiced RGB image: "
+                          << demosaicPath << " ("
+                          << demosaicedRgbBuffer.size() << " bytes)\n";
+            }
+
             // Save the first converted frame as a binary PPM reference image.
             if (frameCount == 1) {
                 const char *snapshotPath = "/tmp/isp-frame.ppm";
@@ -634,7 +878,11 @@ private:
                           << static_cast<unsigned int>(bayerBuffer[1]) << ", "
                           << static_cast<unsigned int>(bayerBuffer[width]) << ", "
                           << static_cast<unsigned int>(bayerBuffer[width + 1])
-                          << " BLC(" << static_cast<unsigned int>(kBlackLevel) << "): OK\n";
+                          << " BLC(" << static_cast<unsigned int>(kBlackLevel) << "): OK"
+                          << " Demosaic RGB[0]: ("
+                          << static_cast<unsigned int>(demosaicedRgbBuffer[0]) << ", "
+                          << static_cast<unsigned int>(demosaicedRgbBuffer[1]) << ", "
+                          << static_cast<unsigned int>(demosaicedRgbBuffer[2]) << ")\n";
             }
 
             // End CPU access and unmap before reusing the request.
