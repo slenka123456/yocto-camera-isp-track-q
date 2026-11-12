@@ -269,6 +269,90 @@ static void applyBlackLevel(std::vector<uint8_t> &bayer, uint8_t blackLevel)
 }
 
 /*
+ * Gray-world auto white balance for an 8-bit RGGB Bayer mosaic.
+ * Separate R, G and B means are measured from their CFA locations. The
+ * average of the three means is the neutral target. Both green positions
+ * contribute to one green mean. Gains are bounded to avoid extreme boosts.
+ */
+struct AwbGains {
+    double red;
+    double green;
+    double blue;
+};
+
+static bool applyGrayWorldAwb(std::vector<uint8_t> &bayer,
+                              unsigned int width,
+                              unsigned int height,
+                              AwbGains &gains)
+{
+    if (width < 2 || height < 2 || (width & 1U) || (height & 1U) ||
+        bayer.size() != static_cast<size_t>(width) * height)
+        return false;
+
+    uint64_t redSum = 0;
+    uint64_t greenSum = 0;
+    uint64_t blueSum = 0;
+    uint64_t redCount = 0;
+    uint64_t greenCount = 0;
+    uint64_t blueCount = 0;
+
+    for (unsigned int y = 0; y < height; ++y) {
+        for (unsigned int x = 0; x < width; ++x) {
+            const uint8_t value = bayer[static_cast<size_t>(y) * width + x];
+            const bool evenRow = (y & 1U) == 0;
+            const bool evenCol = (x & 1U) == 0;
+            if (evenRow && evenCol) {
+                redSum += value;
+                ++redCount;
+            } else if (!evenRow && !evenCol) {
+                blueSum += value;
+                ++blueCount;
+            } else {
+                greenSum += value;
+                ++greenCount;
+            }
+        }
+    }
+
+    if (!redCount || !greenCount || !blueCount)
+        return false;
+
+    const double redMean = static_cast<double>(redSum) / redCount;
+    const double greenMean = static_cast<double>(greenSum) / greenCount;
+    const double blueMean = static_cast<double>(blueSum) / blueCount;
+    if (redMean <= 0.0 || greenMean <= 0.0 || blueMean <= 0.0)
+        return false;
+
+    const double target = (redMean + greenMean + blueMean) / 3.0;
+    constexpr double kMinGain = 0.25;
+    constexpr double kMaxGain = 4.0;
+    const auto boundedGain = [](double value) {
+        return value < kMinGain ? kMinGain
+             : value > kMaxGain ? kMaxGain : value;
+    };
+
+    gains.red = boundedGain(target / redMean);
+    gains.green = boundedGain(target / greenMean);
+    gains.blue = boundedGain(target / blueMean);
+
+    for (unsigned int y = 0; y < height; ++y) {
+        for (unsigned int x = 0; x < width; ++x) {
+            uint8_t &sample = bayer[static_cast<size_t>(y) * width + x];
+            const bool evenRow = (y & 1U) == 0;
+            const bool evenCol = (x & 1U) == 0;
+            const double gain = (evenRow && evenCol) ? gains.red
+                               : (!evenRow && !evenCol) ? gains.blue
+                               : gains.green;
+            const double corrected = static_cast<double>(sample) * gain;
+            sample = static_cast<uint8_t>(corrected >= 255.0
+                       ? 255 : corrected + 0.5);
+        }
+    }
+
+    return true;
+}
+
+/*
  * Bilinear demosaicing for an 8-bit RGGB Bayer mosaic.
  * Output is packed RGB24. At image borders, only in-bounds neighbors
  * of the required CFA colour are averaged.
@@ -465,12 +549,64 @@ static bool runDemosaicSelfTest()
     return true;
 }
 
+static bool runAwbSelfTest()
+{
+    constexpr unsigned int testWidth = 8;
+    constexpr unsigned int testHeight = 8;
+    constexpr size_t testStride = testWidth * 3;
+    constexpr uint8_t testRed = 160;
+    constexpr uint8_t testGreen = 120;
+    constexpr uint8_t testBlue = 80;
+    constexpr uint8_t blackLevel = 16;
+
+    std::vector<uint8_t> input(testStride * testHeight);
+    for (unsigned int y = 0; y < testHeight; ++y) {
+        for (unsigned int x = 0; x < testWidth; ++x) {
+            const size_t p = static_cast<size_t>(y) * testStride + x * 3;
+            input[p] = testRed;
+            input[p + 1] = testGreen;
+            input[p + 2] = testBlue;
+        }
+    }
+
+    std::vector<uint8_t> bayer;
+    std::vector<uint8_t> output(testStride * testHeight);
+    AwbGains gains{};
+    if (!rgb24ToRggb8(input.data(), testWidth, testHeight, testStride, bayer))
+        return false;
+    applyBlackLevel(bayer, blackLevel);
+    if (!applyGrayWorldAwb(bayer, testWidth, testHeight, gains) ||
+        !demosaicRggbBilinear(bayer, testWidth, testHeight,
+                              output.data(), testStride))
+        return false;
+
+    // After BLC the channels are 144, 104 and 64. Gray-world targets 104.
+    for (unsigned int y = 0; y < testHeight; ++y) {
+        for (unsigned int x = 0; x < testWidth; ++x) {
+            const size_t p = static_cast<size_t>(y) * testStride + x * 3;
+            for (unsigned int c = 0; c < 3; ++c) {
+                if (output[p + c] < 103 || output[p + c] > 105) {
+                    std::cerr << "AWB self-test: pixel (" << x << ", " << y
+                              << ") channel " << c << " expected 104 +/- 1, got "
+                              << static_cast<unsigned int>(output[p + c]) << '\n';
+                    return false;
+                }
+            }
+        }
+    }
+
+    std::cout << "Gray-world AWB self-test: PASS (8x8 colour cast corrected; "
+              << "gains R=" << gains.red << " G=" << gains.green
+              << " B=" << gains.blue << "; all pixels including borders)\n";
+    return true;
+}
+
 class Capture
 {
 public:
     int run()
     {
-        if (!runDemosaicSelfTest())
+        if (!runDemosaicSelfTest() || !runAwbSelfTest())
             return -1;
 
         CameraManager manager;
@@ -788,6 +924,41 @@ private:
                           << " (" << bayerBuffer.size() << " bytes)\n";
             }
 
+            AwbGains awbGains{};
+            if (!applyGrayWorldAwb(bayerBuffer, width, height, awbGains)) {
+                std::cerr << "Frame " << frameCount
+                          << ": gray-world AWB failed (invalid/zero channel mean)\n";
+                mapper.unmap();
+                captureError = true;
+                break;
+            }
+
+            if (frameCount == 1) {
+                const char *awbPath = "/tmp/isp-frame-rggb-awb.pgm";
+                std::ofstream awbFile(awbPath, std::ios::binary);
+                if (!awbFile) {
+                    std::cerr << "Unable to open AWB Bayer dump: "
+                              << awbPath << '\n';
+                    mapper.unmap();
+                    captureError = true;
+                    break;
+                }
+                awbFile << "P5\n" << width << " " << height << "\n255\n";
+                awbFile.write(reinterpret_cast<const char *>(bayerBuffer.data()),
+                              static_cast<std::streamsize>(bayerBuffer.size()));
+                awbFile.close();
+                if (!awbFile) {
+                    std::cerr << "Failed writing AWB Bayer dump: "
+                              << awbPath << '\n';
+                    mapper.unmap();
+                    captureError = true;
+                    break;
+                }
+                std::cout << "Applied gray-world AWB gains: R=" << awbGains.red
+                          << " G=" << awbGains.green << " B=" << awbGains.blue
+                          << "\nSaved AWB Bayer dump: " << awbPath << '\n';
+            }
+
             if (!demosaicRggbBilinear(
                     bayerBuffer, width, height,
                     demosaicedRgbBuffer.data(), rgbStride)) {
@@ -879,6 +1050,8 @@ private:
                           << static_cast<unsigned int>(bayerBuffer[width]) << ", "
                           << static_cast<unsigned int>(bayerBuffer[width + 1])
                           << " BLC(" << static_cast<unsigned int>(kBlackLevel) << "): OK"
+                          << " AWB gains(R,G,B): (" << awbGains.red << ", "
+                          << awbGains.green << ", " << awbGains.blue << ")"
                           << " Demosaic RGB[0]: ("
                           << static_cast<unsigned int>(demosaicedRgbBuffer[0]) << ", "
                           << static_cast<unsigned int>(demosaicedRgbBuffer[1]) << ", "
