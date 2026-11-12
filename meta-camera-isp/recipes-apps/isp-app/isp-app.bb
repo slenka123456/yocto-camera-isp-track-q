@@ -14,7 +14,7 @@ S = "${WORKDIR}"
 
 inherit cmake pkgconfig
 
-DEPENDS += "libcamera"
+DEPENDS += "libcamera libyuv"
 
-RDEPENDS:${PN} += "libcamera"
+RDEPENDS:${PN} += "libcamera libyuv"
 

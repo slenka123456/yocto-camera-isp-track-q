@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -437,6 +438,37 @@ private:
                 mapper.unmap();
                 captureError = true;
                 break;
+            }
+
+            // Save the first converted frame as a binary PPM reference image.
+            if (frameCount == 1) {
+                const char *snapshotPath = "/tmp/isp-frame.ppm";
+                std::ofstream snapshot(snapshotPath, std::ios::binary);
+
+                if (!snapshot) {
+                    std::cerr << "Unable to open snapshot file: "
+                              << snapshotPath << '\n';
+                    mapper.unmap();
+                    captureError = true;
+                    break;
+                }
+
+                snapshot << "P6\n" << width << " " << height << "\n255\n";
+                snapshot.write(
+                    reinterpret_cast<const char *>(rgbBuffer.data()),
+                    static_cast<std::streamsize>(rgbBuffer.size()));
+                snapshot.close();
+
+                if (!snapshot) {
+                    std::cerr << "Failed writing RGB snapshot: "
+                              << snapshotPath << '\n';
+                    mapper.unmap();
+                    captureError = true;
+                    break;
+                }
+
+                std::cout << "Saved RGB snapshot: " << snapshotPath
+                          << " (" << rgbBuffer.size() << " bytes)\n";
             }
 
             if (frameCount == 1 || frameCount % 25 == 0) {
