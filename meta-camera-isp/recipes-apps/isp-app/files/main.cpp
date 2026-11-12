@@ -770,6 +770,33 @@ static bool runGammaSelfTest()
     return true;
 }
 
+/*
+ * Report the controls advertised by the selected libcamera camera.
+ * ControlInfoMap is the authoritative capability list for this camera.
+ */
+static void dumpCameraControls(const ControlInfoMap &controls)
+{
+    std::cout << "\nCamera control capabilities\n";
+    std::cout << "---------------------------\n";
+
+    if (controls.empty()) {
+        std::cout << "No controls advertised by this camera.\n";
+        return;
+    }
+
+    for (const auto &entry : controls) {
+        const ControlId *id = entry.first;
+        const ControlInfo &info = entry.second;
+
+        if (!id)
+            continue;
+
+        std::cout << id->name() << ": " << info.toString() << '\n';
+    }
+
+    std::cout << "Total advertised controls: " << controls.size() << "\n\n";
+}
+
 class Capture
 {
 public:
@@ -802,6 +829,9 @@ public:
             manager.stop();
             return -1;
         }
+
+        // Discover capabilities before configuring or starting the stream.
+        dumpCameraControls(camera_->controls());
 
         std::cerr << "RUN: entering capture()\n";
         int ret = capture();
