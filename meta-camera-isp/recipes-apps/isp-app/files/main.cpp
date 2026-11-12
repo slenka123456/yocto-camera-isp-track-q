@@ -15,6 +15,10 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <csignal>
+#include <cstdio>
+#include <jpeglib.h>
+#include <setjmp.h>
 #include <array>
 #include <cmath>
 #include <chrono>
@@ -829,6 +833,89 @@ static bool configureCameraControls(const std::shared_ptr<Camera> &camera,
     return true;
 }
 
+
+/*
+ * A SIGUSR1 request is handled asynchronously by setting this flag only.
+ * JPEG encoding and file I/O happen later in the normal capture thread.
+ */
+static volatile std::sig_atomic_t snapshotRequested = 0;
+
+static void snapshotSignalHandler(int)
+{
+    snapshotRequested = 1;
+}
+
+struct JpegErrorManager {
+    jpeg_error_mgr base;
+    jmp_buf jumpBuffer;
+};
+
+static void jpegErrorExit(j_common_ptr common)
+{
+    JpegErrorManager *error =
+        reinterpret_cast<JpegErrorManager *>(common->err);
+    longjmp(error->jumpBuffer, 1);
+}
+
+static bool saveJpeg(const char *path,
+                     const uint8_t *rgb,
+                     unsigned int width,
+                     unsigned int height,
+                     size_t rgbStride,
+                     int quality = 90)
+{
+    if (!path || !rgb || width == 0 || height == 0 ||
+        rgbStride < static_cast<size_t>(width) * 3)
+        return false;
+
+    FILE *output = std::fopen(path, "wb");
+    if (!output) {
+        std::cerr << "JPEG: cannot open " << path << ": "
+                  << std::strerror(errno) << '\n';
+        return false;
+    }
+
+    jpeg_compress_struct compressor{};
+    JpegErrorManager error{};
+    compressor.err = jpeg_std_error(&error.base);
+    error.base.error_exit = jpegErrorExit;
+
+    if (setjmp(error.jumpBuffer)) {
+        jpeg_destroy_compress(&compressor);
+        std::fclose(output);
+        std::cerr << "JPEG: encoding failed for " << path << '\n';
+        return false;
+    }
+
+    jpeg_create_compress(&compressor);
+    jpeg_stdio_dest(&compressor, output);
+
+    compressor.image_width = width;
+    compressor.image_height = height;
+    compressor.input_components = 3;
+    compressor.in_color_space = JCS_RGB;
+
+    jpeg_set_defaults(&compressor);
+    jpeg_set_quality(&compressor, quality, TRUE);
+    jpeg_start_compress(&compressor, TRUE);
+
+    while (compressor.next_scanline < compressor.image_height) {
+        const uint8_t *row =
+            rgb + static_cast<size_t>(compressor.next_scanline) * rgbStride;
+        JSAMPROW scanline = const_cast<JSAMPROW>(row);
+        jpeg_write_scanlines(&compressor, &scanline, 1);
+    }
+
+    jpeg_finish_compress(&compressor);
+    jpeg_destroy_compress(&compressor);
+
+    const bool writeOk = std::fclose(output) == 0;
+    if (!writeOk)
+        std::cerr << "JPEG: failed closing " << path << '\n';
+
+    return writeOk;
+}
+
 class Capture
 {
 public:
@@ -1317,6 +1404,24 @@ private:
                           << " bytes)\n";
             }
 
+            /*
+             * A snapshot is requested from another shell with:
+             *   kill -USR1 <isp-app-pid>
+             * Save the final gamma-corrected RGB output, not the pre-ISP frame.
+             */
+            if (snapshotRequested) {
+                snapshotRequested = 0;
+                const char *snapshotPath = "/tmp/isp-snapshot.jpg";
+                if (saveJpeg(snapshotPath, demosaicedRgbBuffer.data(),
+                             width, height, rgbStride)) {
+                    std::cout << "Saved JPEG snapshot: " << snapshotPath
+                              << " (" << width << "x" << height
+                              << ", quality=90)\n";
+                } else {
+                    std::cerr << "Failed to save JPEG snapshot\n";
+                }
+            }
+
             // Save the first converted frame as a binary PPM reference image.
             if (frameCount == 1) {
                 const char *snapshotPath = "/tmp/isp-frame.ppm";
@@ -1437,6 +1542,14 @@ private:
 
 int main()
 {
+    if (std::signal(SIGUSR1, snapshotSignalHandler) == SIG_ERR) {
+        std::cerr << "Failed to install SIGUSR1 snapshot handler\n";
+        return 1;
+    }
+
+    std::cout << "Snapshot trigger: kill -USR1 <isp-app-pid>; "
+              << "output: /tmp/isp-snapshot.jpg\n";
+
     Capture capture;
     return capture.run();
 }

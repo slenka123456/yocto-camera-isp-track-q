@@ -18,3 +18,6 @@ DEPENDS += "libcamera libyuv"
 
 RDEPENDS:${PN} += "libcamera libyuv"
 
+DEPENDS += "libjpeg-turbo"
+
+RDEPENDS:${PN} += "libjpeg-turbo"
