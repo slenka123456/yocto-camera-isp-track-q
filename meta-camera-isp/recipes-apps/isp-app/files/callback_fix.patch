@@ -1,0 +1,22 @@
+
+--- main.cpp
++++ main.cpp
+@@
+-class Capture : public Object
++class Capture
+@@
+-        camera_->requestCompleted.connect(
+-            this, &Capture::requestComplete);
++        camera_->requestCompleted.connect(
++            [this](Request *request) {
++                requestComplete(request);
++            });
+@@
+-        if (request->status() == Request::RequestCancelled)
+-            return;
+-
+         {
+             std::lock_guard<std::mutex> lock(mutex_);
+             completed_.push(request);
+         }
+
