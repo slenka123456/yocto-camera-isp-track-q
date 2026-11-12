@@ -1,18 +1,206 @@
-
 #include <libcamera/camera.h>
 #include <libcamera/camera_manager.h>
+#include <libcamera/framebuffer.h>
 #include <libcamera/framebuffer_allocator.h>
 #include <libcamera/formats.h>
 #include <libcamera/request.h>
 
+#include <linux/dma-buf.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
+#include <cstring>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <vector>
 
 using namespace libcamera;
+
+class FrameBufferMapper
+{
+public:
+    FrameBufferMapper() = default;
+    FrameBufferMapper(const FrameBufferMapper &) = delete;
+    FrameBufferMapper &operator=(const FrameBufferMapper &) = delete;
+
+    ~FrameBufferMapper() { unmap(); }
+
+    bool mapForRead(FrameBuffer *buffer)
+    {
+        unmap();
+
+        if (!buffer) {
+            std::cerr << "Mapper: null FrameBuffer\n";
+            return false;
+        }
+
+        const auto &planes = buffer->planes();
+        const auto &metadataPlanes = buffer->metadata().planes();
+
+        if (planes.size() < 2 || metadataPlanes.size() < 2) {
+            std::cerr << "Mapper: expected at least two NV12 planes; got "
+                      << planes.size() << " buffer planes and "
+                      << metadataPlanes.size() << " metadata planes\n";
+            return false;
+        }
+
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        if (pageSize <= 0) {
+            std::cerr << "Mapper: unable to determine page size\n";
+            return false;
+        }
+
+        const uint64_t pageMask = static_cast<uint64_t>(pageSize) - 1;
+
+        // Map the Y and UV planes. Ignore any extra zero-length plane.
+        for (unsigned int i = 0; i < 2; ++i) {
+            const FrameBuffer::Plane &plane = planes[i];
+
+            if (!plane.fd.isValid() || plane.fd.get() < 0 ||
+                plane.length == 0 ||
+                plane.offset == FrameBuffer::Plane::kInvalidOffset) {
+                std::cerr << "Mapper: invalid FD, offset or length for plane "
+                          << i << '\n';
+                unmap();
+                return false;
+            }
+
+            if (metadataPlanes[i].bytesused > plane.length) {
+                std::cerr << "Mapper: bytesused exceeds allocation for plane "
+                          << i << " (bytesused=" << metadataPlanes[i].bytesused
+                          << ", length=" << plane.length << ")\n";
+                unmap();
+                return false;
+            }
+
+            const uint64_t planeOffset = plane.offset;
+            const uint64_t alignedOffset = planeOffset & ~pageMask;
+            const uint64_t delta = planeOffset - alignedOffset;
+            const uint64_t mapLength = delta + plane.length;
+
+            if (mapLength > std::numeric_limits<size_t>::max() ||
+                alignedOffset >
+                    static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+                std::cerr << "Mapper: mapping range is too large\n";
+                unmap();
+                return false;
+            }
+
+            void *address = mmap(nullptr, static_cast<size_t>(mapLength),
+                                 PROT_READ, MAP_SHARED, plane.fd.get(),
+                                 static_cast<off_t>(alignedOffset));
+            if (address == MAP_FAILED) {
+                std::cerr << "Mapper: mmap failed for plane " << i << ": "
+                          << std::strerror(errno) << '\n';
+                unmap();
+                return false;
+            }
+
+            mappings_.push_back({
+                address,
+                static_cast<size_t>(mapLength),
+                static_cast<const uint8_t *>(address) + delta,
+                metadataPlanes[i].bytesused
+            });
+
+            // DMA_BUF_IOCTL_SYNC is per DMA-BUF object, not per plane.
+            const int fd = plane.fd.get();
+            bool found = false;
+            for (int existing : syncFds_) {
+                if (existing == fd) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+                syncFds_.push_back(fd);
+        }
+
+        for (int fd : syncFds_) {
+            if (!syncDmaBuf(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ)) {
+                std::cerr << "Mapper: DMA_BUF_SYNC_START failed: "
+                          << std::strerror(errno) << '\n';
+                endCpuAccess();
+                unmapMappings();
+                syncFds_.clear();
+                return false;
+            }
+            syncedFds_.push_back(fd);
+        }
+
+        return true;
+    }
+
+    const uint8_t *planeData(unsigned int index) const
+    {
+        return index < mappings_.size() ? mappings_[index].data : nullptr;
+    }
+
+    size_t planeBytesUsed(unsigned int index) const
+    {
+        return index < mappings_.size() ? mappings_[index].bytesUsed : 0;
+    }
+
+    void unmap()
+    {
+        endCpuAccess();
+        unmapMappings();
+        syncFds_.clear();
+    }
+
+private:
+    struct Mapping {
+        void *base;
+        size_t length;
+        const uint8_t *data;
+        size_t bytesUsed;
+    };
+
+    static bool syncDmaBuf(int fd, uint64_t flags)
+    {
+        dma_buf_sync syncInfo = {};
+        syncInfo.flags = flags;
+
+        int ret;
+        do {
+            ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &syncInfo);
+        } while (ret < 0 && errno == EINTR);
+
+        return ret == 0;
+    }
+
+    void endCpuAccess()
+    {
+        for (auto it = syncedFds_.rbegin(); it != syncedFds_.rend(); ++it) {
+            if (!syncDmaBuf(*it, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ)) {
+                std::cerr << "Mapper: DMA_BUF_SYNC_END failed: "
+                          << std::strerror(errno) << '\n';
+            }
+        }
+        syncedFds_.clear();
+    }
+
+    void unmapMappings()
+    {
+        for (auto it = mappings_.rbegin(); it != mappings_.rend(); ++it) {
+            if (it->base != MAP_FAILED)
+                munmap(it->base, it->length);
+        }
+        mappings_.clear();
+    }
+
+    std::vector<Mapping> mappings_;
+    std::vector<int> syncFds_;
+    std::vector<int> syncedFds_;
+};
 
 class Capture
 {
@@ -22,13 +210,12 @@ public:
         CameraManager manager;
 
         std::cerr << "RUN: starting camera manager\n";
-	if (manager.start()) {
+        if (manager.start()) {
             std::cerr << "Failed to start CameraManager\n";
             return -1;
         }
 
         auto cameras = manager.cameras();
-
         if (cameras.empty()) {
             std::cerr << "No cameras found\n";
             manager.stop();
@@ -36,7 +223,6 @@ public:
         }
 
         camera_ = cameras.front();
-
         std::cout << "Using camera: " << camera_->id() << '\n';
 
         if (camera_->acquire()) {
@@ -45,67 +231,57 @@ public:
             return -1;
         }
 
-	std::cerr << "RUN: entering capture()\n";
+        std::cerr << "RUN: entering capture()\n";
         int ret = capture();
+        std::cerr << "RUN: capture() returned\n";
 
-	std::cerr << "RUN: capture() returned\n";
-
-	std::cerr << "RUN: releasing camera\n";
+        std::cerr << "RUN: releasing camera\n";
         camera_->release();
-	std::cerr << "RUN: camera released\n";
+        std::cerr << "RUN: camera released\n";
 
-	std::cerr << "RUN: resetting camera pointer\n";	
-	camera_.reset();	
-	std::cerr << "RUN: camera pointer reset\n";
+        std::cerr << "RUN: resetting camera pointer\n";
+        camera_.reset();
+        std::cerr << "RUN: camera pointer reset\n";
 
-	std::cerr << "RUN: stopping camera manager\n";	
-	manager.stop();
-	std::cerr << "RUN: camera manager stopped\n";
+        std::cerr << "RUN: stopping camera manager\n";
+        manager.stop();
+        std::cerr << "RUN: camera manager stopped\n";
         return ret;
     }
 
 private:
     int capture()
     {
-        auto config = camera_->generateConfiguration(
-            { StreamRole::Viewfinder });
-
+        auto config = camera_->generateConfiguration({ StreamRole::Viewfinder });
         if (!config) {
             std::cerr << "Failed to generate configuration\n";
             return -1;
         }
 
         StreamConfiguration &streamConfig = config->at(0);
-
         streamConfig.size = Size(1920, 1080);
         streamConfig.pixelFormat = formats::NV12;
 
         CameraConfiguration::Status status = config->validate();
-
         if (status == CameraConfiguration::Invalid) {
             std::cerr << "Invalid camera configuration\n";
             return -1;
         }
 
-        std::cout << "Configured stream: "
-                  << streamConfig.toString() << '\n';
-
+        std::cout << "Configured stream: " << streamConfig.toString() << '\n';
         if (camera_->configure(config.get())) {
             std::cerr << "Camera configuration failed\n";
             return -1;
         }
 
         Stream *stream = streamConfig.stream();
-
         FrameBufferAllocator allocator(camera_);
-
         if (allocator.allocate(stream) < 0) {
             std::cerr << "Buffer allocation failed\n";
             return -1;
         }
 
         const auto &buffers = allocator.buffers(stream);
-
         if (buffers.empty()) {
             std::cerr << "No frame buffers allocated\n";
             allocator.free(stream);
@@ -113,27 +289,23 @@ private:
         }
 
         for (const auto &buffer : buffers) {
-            std::unique_ptr<Request> request =
-                camera_->createRequest();
-
+            std::unique_ptr<Request> request = camera_->createRequest();
             if (!request || request->addBuffer(stream, buffer.get())) {
                 std::cerr << "Failed to create request\n";
+                requests_.clear();
                 allocator.free(stream);
                 return -1;
             }
-
             requests_.push_back(std::move(request));
         }
 
-        // libcamera 0.4.0: pass receiver object and callable.
         camera_->requestCompleted.connect(
-            this,
-            [this](Request *request) {
-                requestComplete(request);
-            });
+            this, [this](Request *request) { requestComplete(request); });
 
         if (camera_->start()) {
             std::cerr << "Camera start failed\n";
+            camera_->requestCompleted.disconnect(this);
+            requests_.clear();
             allocator.free(stream);
             return -1;
         }
@@ -142,34 +314,28 @@ private:
             if (camera_->queueRequest(request.get())) {
                 std::cerr << "Failed to queue request\n";
                 camera_->stop();
+                camera_->requestCompleted.disconnect(this);
+                requests_.clear();
                 allocator.free(stream);
                 return -1;
             }
         }
 
         std::cout << "Capturing 100 frames...\n";
-
         const auto startTime = std::chrono::steady_clock::now();
-
         unsigned int frameCount = 0;
         bool captureError = false;
 
         while (frameCount < 100) {
             Request *request = nullptr;
-
             {
                 std::unique_lock<std::mutex> lock(mutex_);
-
-                bool ready = condition_.wait_for(
-                    lock,
-                    std::chrono::seconds(5),
-                    [this] {
-                        return !completed_.empty();
-                    });
+                const bool ready = condition_.wait_for(
+                    lock, std::chrono::seconds(5),
+                    [this] { return !completed_.empty(); });
 
                 if (!ready) {
-                    std::cerr
-                        << "Timeout waiting for completed request\n";
+                    std::cerr << "Timeout waiting for completed request\n";
                     captureError = true;
                     break;
                 }
@@ -185,17 +351,40 @@ private:
             }
 
             ++frameCount;
+            FrameBuffer *buffer = request->buffers().begin()->second;
 
-            auto buffer = request->buffers().begin()->second;
+            FrameBufferMapper mapper;
+            if (!mapper.mapForRead(buffer)) {
+                captureError = true;
+                break;
+            }
+
+            const uint8_t *y = mapper.planeData(0);
+            const uint8_t *uv = mapper.planeData(1);
+            const size_t yBytes = mapper.planeBytesUsed(0);
+            const size_t uvBytes = mapper.planeBytesUsed(1);
+
+            if (!y || !uv || yBytes == 0 || uvBytes == 0) {
+                std::cerr << "Frame " << frameCount
+                          << ": empty NV12 plane data\n";
+                mapper.unmap();
+                captureError = true;
+                break;
+            }
 
             std::cout << "Frame: " << frameCount
-                      << " Sequence: "
-                      << buffer->metadata().sequence
+                      << " Sequence: " << buffer->metadata().sequence
+                      << " Y-bytesused: " << yBytes
+                      << " UV-bytesused: " << uvBytes
+                      << " Y[0]: " << static_cast<unsigned int>(y[0])
+                      << " UV[0]: " << static_cast<unsigned int>(uv[0])
                       << '\n';
+
+            // End CPU access and unmap before reusing the request.
+            mapper.unmap();
 
             if (frameCount < 100) {
                 request->reuse(Request::ReuseBuffers);
-
                 if (camera_->queueRequest(request)) {
                     std::cerr << "Failed to requeue request\n";
                     captureError = true;
@@ -206,42 +395,32 @@ private:
 
         std::cerr << "Shutdown: stopping camera\n";
         camera_->stop();
-
-        // Disconnect before this Capture object is destroyed.
         std::cerr << "Shutdown: disconnecting signal\n";
-	camera_->requestCompleted.disconnect(this);
+        camera_->requestCompleted.disconnect(this);
 
-	std::cerr << "Shutdown: clearing completion queue\n";
-	// Clear pending completed-request pointers.
-	{
-    		std::lock_guard<std::mutex> lock(mutex_);
-	
-    		while (!completed_.empty())
-        	completed_.pop();
-	}
-
-	std::cerr << "Shutdown: clearing requests\n";
-	// Destroy requests before freeing their frame buffers.
-	requests_.clear();		
-      
-        std::cerr << "Shutdown: freeing allocator\n";	
-       	allocator.free(stream);	
-	std::cerr << "Shutdown: cleanup complete\n";
-
-	const auto endTime = std::chrono::steady_clock::now();
-
-        double elapsed =
-            std::chrono::duration<double>(
-                endTime - startTime).count();
-
-        std::cout << "\nCapture summary\n";
-        std::cout << "Captured frames: " << frameCount << '\n';
-        std::cout << "Elapsed time: " << elapsed << " seconds\n";
-
-        if (elapsed > 0) {
-            std::cout << "Average FPS: "
-                      << frameCount / elapsed << '\n';
+        std::cerr << "Shutdown: clearing completion queue\n";
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            while (!completed_.empty())
+                completed_.pop();
         }
+
+        std::cerr << "Shutdown: clearing requests\n";
+        requests_.clear();
+        std::cerr << "Shutdown: freeing allocator\n";
+        allocator.free(stream);
+        std::cerr << "Shutdown: cleanup complete\n";
+
+        const auto endTime = std::chrono::steady_clock::now();
+        const double elapsed =
+            std::chrono::duration<double>(endTime - startTime).count();
+
+        std::cout << "\nCapture summary\n"
+                  << "Captured frames: " << frameCount << '\n'
+                  << "Elapsed time: " << elapsed << " seconds\n";
+
+        if (elapsed > 0)
+            std::cout << "Average FPS: " << frameCount / elapsed << '\n';
 
         return (!captureError && frameCount == 100) ? 0 : -1;
     }
@@ -252,14 +431,11 @@ private:
             std::lock_guard<std::mutex> lock(mutex_);
             completed_.push(request);
         }
-
         condition_.notify_one();
     }
 
     std::shared_ptr<Camera> camera_;
-
     std::vector<std::unique_ptr<Request>> requests_;
-
     std::mutex mutex_;
     std::condition_variable condition_;
     std::queue<Request *> completed_;
@@ -270,4 +446,3 @@ int main()
     Capture capture;
     return capture.run();
 }
-
