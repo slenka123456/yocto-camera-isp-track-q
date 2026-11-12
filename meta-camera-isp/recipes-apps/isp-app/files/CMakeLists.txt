@@ -7,12 +7,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBCAMERA REQUIRED IMPORTED_TARGET libcamera)
+pkg_check_modules(LIBYUV REQUIRED IMPORTED_TARGET libyuv)
 
 add_executable(isp-app main.cpp)
 
 target_link_libraries(isp-app
     PRIVATE
     PkgConfig::LIBCAMERA
+    PkgConfig::LIBYUV
 )
 
 install(TARGETS isp-app

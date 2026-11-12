@@ -5,6 +5,8 @@
 #include <libcamera/formats.h>
 #include <libcamera/request.h>
 
+#include <libyuv/convert_argb.h>
+
 #include <linux/dma-buf.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -274,6 +276,35 @@ private:
             return -1;
         }
 
+        const unsigned int width = streamConfig.size.width;
+        const unsigned int height = streamConfig.size.height;
+        const unsigned int yStride = streamConfig.stride;
+
+        if (width == 0 || height == 0 || (width & 1U) || (height & 1U) ||
+            yStride < width ||
+            width > static_cast<unsigned int>(std::numeric_limits<int>::max() / 3) ||
+            yStride > static_cast<unsigned int>(std::numeric_limits<int>::max())) {
+            std::cerr << "Invalid NV12 dimensions or stride: "
+                      << width << "x" << height
+                      << ", stride=" << yStride << '\n';
+            return -1;
+        }
+
+        const size_t rgbStride = static_cast<size_t>(width) * 3;
+        const size_t rgbSize = rgbStride * height;
+        if (rgbSize / height != rgbStride ||
+            rgbStride > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            std::cerr << "RGB output buffer size overflow\n";
+            return -1;
+        }
+
+        // Allocate once and reuse for every captured frame.
+        std::vector<uint8_t> rgbBuffer(rgbSize);
+
+        std::cout << "RGB output: " << width << "x" << height
+                  << " RGB24, stride=" << rgbStride
+                  << ", size=" << rgbSize << " bytes\n";
+
         Stream *stream = streamConfig.stream();
         FrameBufferAllocator allocator(camera_);
         if (allocator.allocate(stream) < 0) {
@@ -372,13 +403,56 @@ private:
                 break;
             }
 
-            std::cout << "Frame: " << frameCount
-                      << " Sequence: " << buffer->metadata().sequence
-                      << " Y-bytesused: " << yBytes
-                      << " UV-bytesused: " << uvBytes
-                      << " Y[0]: " << static_cast<unsigned int>(y[0])
-                      << " UV[0]: " << static_cast<unsigned int>(uv[0])
-                      << '\n';
+            const size_t requiredYBytes =
+                static_cast<size_t>(yStride) * height;
+            const size_t requiredUVBytes =
+                static_cast<size_t>(yStride) * (height / 2);
+
+            if (yBytes < requiredYBytes || uvBytes < requiredUVBytes) {
+                std::cerr << "Frame " << frameCount
+                          << ": NV12 data is smaller than expected "
+                          << "(Y=" << yBytes << "/" << requiredYBytes
+                          << ", UV=" << uvBytes << "/" << requiredUVBytes
+                          << ")\\n";
+                mapper.unmap();
+                captureError = true;
+                break;
+            }
+
+            // NV12 uses equal Y and UV row strides; UV is interleaved.
+            const int conversionResult = libyuv::NV12ToRGB24(
+                y,
+                static_cast<int>(yStride),
+                uv,
+                static_cast<int>(yStride),
+                rgbBuffer.data(),
+                static_cast<int>(rgbStride),
+                static_cast<int>(width),
+                static_cast<int>(height));
+
+            if (conversionResult != 0) {
+                std::cerr << "Frame " << frameCount
+                          << ": libyuv NV12ToRGB24 failed with code "
+                          << conversionResult << '\n';
+                mapper.unmap();
+                captureError = true;
+                break;
+            }
+
+            if (frameCount == 1 || frameCount % 25 == 0) {
+                std::cout << "Frame: " << frameCount
+                          << " Sequence: " << buffer->metadata().sequence
+                          << " Y-bytesused: " << yBytes
+                          << " UV-bytesused: " << uvBytes
+                          << " Y[0]: " << static_cast<unsigned int>(y[0])
+                          << " U[0]: " << static_cast<unsigned int>(uv[0])
+                          << " V[0]: " << static_cast<unsigned int>(uv[1])
+                          << " RGB[0]: ("
+                          << static_cast<unsigned int>(rgbBuffer[0]) << ", "
+                          << static_cast<unsigned int>(rgbBuffer[1]) << ", "
+                          << static_cast<unsigned int>(rgbBuffer[2]) << ")"
+                          << " conversion: OK\n";
+            }
 
             // End CPU access and unmap before reusing the request.
             mapper.unmap();
