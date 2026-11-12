@@ -205,6 +205,53 @@ private:
     std::vector<int> syncedFds_;
 };
 
+/*
+ * Build an 8-bit RGGB Bayer mosaic from an RGB24 image.
+ *
+ * This is synthetic Bayer data: it samples the corresponding RGB channel
+ * at each pixel location. It is not raw sensor data.
+ */
+static bool rgb24ToRggb8(const uint8_t *rgb,
+                         unsigned int width,
+                         unsigned int height,
+                         size_t rgbStride,
+                         std::vector<uint8_t> &bayer)
+{
+    if (!rgb || width == 0 || height == 0 ||
+        (width & 1U) || (height & 1U) ||
+        rgbStride < static_cast<size_t>(width) * 3)
+        return false;
+
+    const size_t bayerSize = static_cast<size_t>(width) * height;
+    if (bayerSize / height != width)
+        return false;
+
+    bayer.resize(bayerSize);
+
+    for (unsigned int row = 0; row < height; ++row) {
+        const uint8_t *rgbRow = rgb + static_cast<size_t>(row) * rgbStride;
+        uint8_t *bayerRow = bayer.data() + static_cast<size_t>(row) * width;
+
+        for (unsigned int col = 0; col < width; ++col) {
+            const uint8_t *pixel = rgbRow + static_cast<size_t>(col) * 3;
+            const bool evenRow = (row & 1U) == 0;
+            const bool evenCol = (col & 1U) == 0;
+
+            if (evenRow && evenCol) {
+                bayerRow[col] = pixel[0]; // R
+            } else if (evenRow && !evenCol) {
+                bayerRow[col] = pixel[1]; // G on R row
+            } else if (!evenRow && evenCol) {
+                bayerRow[col] = pixel[1]; // G on B row
+            } else {
+                bayerRow[col] = pixel[2]; // B
+            }
+        }
+    }
+
+    return true;
+}
+
 class Capture
 {
 public:
@@ -301,6 +348,9 @@ private:
 
         // Allocate once and reuse for every captured frame.
         std::vector<uint8_t> rgbBuffer(rgbSize);
+
+        std::vector<uint8_t> bayerBuffer;
+        const size_t bayerSize = static_cast<size_t>(width) * height;
 
         std::cout << "RGB output: " << width << "x" << height
                   << " RGB24, stride=" << rgbStride
@@ -440,6 +490,47 @@ private:
                 break;
             }
 
+            if (!rgb24ToRggb8(rgbBuffer.data(), width, height,
+                              rgbStride, bayerBuffer) ||
+                bayerBuffer.size() != bayerSize) {
+                std::cerr << "Frame " << frameCount
+                          << ": RGB24 to RGGB Bayer conversion failed\n";
+                mapper.unmap();
+                captureError = true;
+                break;
+            }
+
+            if (frameCount == 1) {
+                const char *bayerPath = "/tmp/isp-frame-rggb.pgm";
+                std::ofstream bayerFile(bayerPath, std::ios::binary);
+
+                if (!bayerFile) {
+                    std::cerr << "Unable to open Bayer dump: "
+                              << bayerPath << '\n';
+                    mapper.unmap();
+                    captureError = true;
+                    break;
+                }
+
+                bayerFile << "P5\n" << width << " " << height << "\n255\n";
+                bayerFile.write(
+                    reinterpret_cast<const char *>(bayerBuffer.data()),
+                    static_cast<std::streamsize>(bayerBuffer.size()));
+                bayerFile.close();
+
+                if (!bayerFile) {
+                    std::cerr << "Failed writing Bayer dump: "
+                              << bayerPath << '\n';
+                    mapper.unmap();
+                    captureError = true;
+                    break;
+                }
+
+                std::cout << "Saved synthetic RGGB Bayer dump: "
+                          << bayerPath << " (" << bayerBuffer.size()
+                          << " bytes)\n";
+            }
+
             // Save the first converted frame as a binary PPM reference image.
             if (frameCount == 1) {
                 const char *snapshotPath = "/tmp/isp-frame.ppm";
@@ -483,7 +574,12 @@ private:
                           << static_cast<unsigned int>(rgbBuffer[0]) << ", "
                           << static_cast<unsigned int>(rgbBuffer[1]) << ", "
                           << static_cast<unsigned int>(rgbBuffer[2]) << ")"
-                          << " conversion: OK\n";
+                          << " Bayer[0..3]: "
+                          << static_cast<unsigned int>(bayerBuffer[0]) << ", "
+                          << static_cast<unsigned int>(bayerBuffer[1]) << ", "
+                          << static_cast<unsigned int>(bayerBuffer[width]) << ", "
+                          << static_cast<unsigned int>(bayerBuffer[width + 1])
+                          << " RGGB: OK\n";
             }
 
             // End CPU access and unmap before reusing the request.
