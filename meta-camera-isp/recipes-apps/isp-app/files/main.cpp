@@ -13,6 +13,8 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <array>
+#include <cmath>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -698,12 +700,83 @@ static bool runCcmSelfTest()
     return true;
 }
 
+
+/*
+ * Apply a display-oriented gamma encoding using a 256-entry lookup table.
+ * The input is treated as normalized linear RGB and encoded with gamma 2.2.
+ * This is a demonstration transfer function, not a sensor/display calibration.
+ */
+static const std::array<uint8_t, 256> &gammaLut()
+{
+    static const std::array<uint8_t, 256> lut = [] {
+        std::array<uint8_t, 256> values{};
+        constexpr double kEncodingExponent = 1.0 / 2.2;
+        for (unsigned int i = 0; i < values.size(); ++i) {
+            const double normalized = static_cast<double>(i) / 255.0;
+            const double encoded = 255.0 * std::pow(normalized, kEncodingExponent);
+            values[i] = static_cast<uint8_t>(encoded + 0.5);
+        }
+        return values;
+    }();
+    return lut;
+}
+
+static bool applyGammaCorrection(uint8_t *rgb,
+                                 unsigned int width,
+                                 unsigned int height,
+                                 size_t rgbStride)
+{
+    if (!rgb || width == 0 || height == 0 ||
+        rgbStride < static_cast<size_t>(width) * 3)
+        return false;
+
+    const auto &lut = gammaLut();
+    for (unsigned int y = 0; y < height; ++y) {
+        uint8_t *row = rgb + static_cast<size_t>(y) * rgbStride;
+        for (unsigned int x = 0; x < width * 3U; ++x)
+            row[x] = lut[row[x]];
+    }
+    return true;
+}
+
+static bool runGammaSelfTest()
+{
+    // Check representative values against gamma-2.2 reference values.
+    constexpr std::array<unsigned int, 5> inputs = { 0, 32, 64, 128, 255 };
+    constexpr std::array<unsigned int, 5> expected = { 0, 99, 136, 186, 255 };
+    const auto &lut = gammaLut();
+
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        if (lut[inputs[i]] != expected[i]) {
+            std::cerr << "Gamma self-test: input " << inputs[i]
+                      << " expected " << expected[i] << " got "
+                      << static_cast<unsigned int>(lut[inputs[i]]) << '\n';
+            return false;
+        }
+    }
+
+    // The transfer function must be monotonic and preserve both endpoints.
+    if (lut.front() != 0 || lut.back() != 255)
+        return false;
+    for (size_t i = 1; i < lut.size(); ++i) {
+        if (lut[i] < lut[i - 1]) {
+            std::cerr << "Gamma self-test: LUT is not monotonic at " << i << '\n';
+            return false;
+        }
+    }
+
+    std::cout << "Gamma self-test: PASS (gamma 2.2 LUT reference values, "
+              << "monotonicity and endpoints)\n";
+    return true;
+}
+
 class Capture
 {
 public:
     int run()
     {
-        if (!runDemosaicSelfTest() || !runAwbSelfTest() || !runCcmSelfTest())
+        if (!runDemosaicSelfTest() || !runAwbSelfTest() ||
+            !runCcmSelfTest() || !runGammaSelfTest())
             return -1;
 
         CameraManager manager;
@@ -1134,6 +1207,42 @@ private:
                 }
                 std::cout << "Applied demonstration CCM; saved corrected RGB: "
                           << ccmPath << " (" << demosaicedRgbBuffer.size()
+                          << " bytes)\n";
+            }
+
+            if (!applyGammaCorrection(
+                    demosaicedRgbBuffer.data(), width, height, rgbStride)) {
+                std::cerr << "Frame " << frameCount
+                          << ": gamma correction failed\n";
+                mapper.unmap();
+                captureError = true;
+                break;
+            }
+
+            if (frameCount == 1) {
+                const char *gammaPath = "/tmp/isp-frame-gamma.ppm";
+                std::ofstream gammaFile(gammaPath, std::ios::binary);
+                if (!gammaFile) {
+                    std::cerr << "Unable to open gamma RGB image: "
+                              << gammaPath << '\n';
+                    mapper.unmap();
+                    captureError = true;
+                    break;
+                }
+                gammaFile << "P6\n" << width << " " << height << "\n255\n";
+                gammaFile.write(
+                    reinterpret_cast<const char *>(demosaicedRgbBuffer.data()),
+                    static_cast<std::streamsize>(demosaicedRgbBuffer.size()));
+                gammaFile.close();
+                if (!gammaFile) {
+                    std::cerr << "Failed writing gamma RGB image: "
+                              << gammaPath << '\n';
+                    mapper.unmap();
+                    captureError = true;
+                    break;
+                }
+                std::cout << "Applied gamma 2.2 LUT; saved output: "
+                          << gammaPath << " (" << demosaicedRgbBuffer.size()
                           << " bytes)\n";
             }
 
