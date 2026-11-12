@@ -601,12 +601,109 @@ static bool runAwbSelfTest()
     return true;
 }
 
+
+/*
+ * Demonstration 3x3 colour correction matrix.
+ * This is intentionally near-identity and is not sensor-calibrated.
+ */
+static bool applyColourCorrectionMatrix(uint8_t *rgb,
+                                        unsigned int width,
+                                        unsigned int height,
+                                        size_t rgbStride)
+{
+    if (!rgb || width == 0 || height == 0 ||
+        rgbStride < static_cast<size_t>(width) * 3)
+        return false;
+
+    static constexpr double matrix[3][3] = {
+        { 1.05, -0.03, -0.02 },
+        { -0.02, 1.04, -0.02 },
+        { -0.03, -0.01, 1.04 }
+    };
+
+    for (unsigned int y = 0; y < height; ++y) {
+        uint8_t *row = rgb + static_cast<size_t>(y) * rgbStride;
+        for (unsigned int x = 0; x < width; ++x) {
+            uint8_t *pixel = row + static_cast<size_t>(x) * 3;
+            const double r = pixel[0];
+            const double g = pixel[1];
+            const double b = pixel[2];
+
+            const double correctedR = matrix[0][0] * r +
+                                      matrix[0][1] * g +
+                                      matrix[0][2] * b;
+            const double correctedG = matrix[1][0] * r +
+                                      matrix[1][1] * g +
+                                      matrix[1][2] * b;
+            const double correctedB = matrix[2][0] * r +
+                                      matrix[2][1] * g +
+                                      matrix[2][2] * b;
+
+            auto clampToByte = [](double value) -> uint8_t {
+                if (value <= 0.0) return 0;
+                if (value >= 255.0) return 255;
+                return static_cast<uint8_t>(value + 0.5);
+            };
+
+            pixel[0] = clampToByte(correctedR);
+            pixel[1] = clampToByte(correctedG);
+            pixel[2] = clampToByte(correctedB);
+        }
+    }
+    return true;
+}
+
+static bool runCcmSelfTest()
+{
+    constexpr unsigned int width = 2;
+    constexpr unsigned int height = 2;
+    constexpr size_t stride = width * 3;
+    // Neutral gray should remain neutral because each matrix row sums to 1.
+    std::vector<uint8_t> neutral(stride * height, 128);
+    if (!applyColourCorrectionMatrix(neutral.data(), width, height, stride))
+        return false;
+
+    for (size_t i = 0; i < neutral.size(); ++i) {
+        if (neutral[i] != 128) {
+            std::cerr << "CCM self-test: neutral gray changed at byte "
+                      << i << " to " << static_cast<unsigned int>(neutral[i])
+                      << '\n';
+            return false;
+        }
+    }
+
+    // Check a known non-neutral RGB sample against the matrix calculation.
+    std::vector<uint8_t> sample(stride * height, 0);
+    for (size_t i = 0; i < sample.size(); i += 3) {
+        sample[i] = 100;
+        sample[i + 1] = 120;
+        sample[i + 2] = 140;
+    }
+    if (!applyColourCorrectionMatrix(sample.data(), width, height, stride))
+        return false;
+
+    // Expected rounded result: (99, 120, 141).
+    for (size_t i = 0; i < sample.size(); i += 3) {
+        if (sample[i] != 99 || sample[i + 1] != 120 || sample[i + 2] != 141) {
+            std::cerr << "CCM self-test: expected (99,120,141), got ("
+                      << static_cast<unsigned int>(sample[i]) << ","
+                      << static_cast<unsigned int>(sample[i + 1]) << ","
+                      << static_cast<unsigned int>(sample[i + 2]) << ")\n";
+            return false;
+        }
+    }
+
+    std::cout << "CCM self-test: PASS (neutral gray preserved; "
+              << "known RGB sample corrected)\n";
+    return true;
+}
+
 class Capture
 {
 public:
     int run()
     {
-        if (!runDemosaicSelfTest() || !runAwbSelfTest())
+        if (!runDemosaicSelfTest() || !runAwbSelfTest() || !runCcmSelfTest())
             return -1;
 
         CameraManager manager;
@@ -820,7 +917,7 @@ private:
                           << ": NV12 data is smaller than expected "
                           << "(Y=" << yBytes << "/" << requiredYBytes
                           << ", UV=" << uvBytes << "/" << requiredUVBytes
-                          << ")\\n";
+                          << ")\n";
                 mapper.unmap();
                 captureError = true;
                 break;
@@ -999,6 +1096,45 @@ private:
                 std::cout << "Saved bilinear demosaiced RGB image: "
                           << demosaicPath << " ("
                           << demosaicedRgbBuffer.size() << " bytes)\n";
+            }
+
+
+            if (!applyColourCorrectionMatrix(
+                    demosaicedRgbBuffer.data(), width, height, rgbStride)) {
+                std::cerr << "Frame " << frameCount
+                          << ": colour correction matrix failed\n";
+                mapper.unmap();
+                captureError = true;
+                break;
+            }
+
+            if (frameCount == 1) {
+                const char *ccmPath = "/tmp/isp-frame-ccm.ppm";
+                std::ofstream ccmFile(ccmPath, std::ios::binary);
+                if (!ccmFile) {
+                    std::cerr << "Unable to open CCM RGB image: "
+                              << ccmPath << '\n';
+                    mapper.unmap();
+                    captureError = true;
+                    break;
+                }
+
+                ccmFile << "P6\n" << width << " " << height << "\n255\n";
+                ccmFile.write(
+                    reinterpret_cast<const char *>(demosaicedRgbBuffer.data()),
+                    static_cast<std::streamsize>(demosaicedRgbBuffer.size()));
+                ccmFile.close();
+
+                if (!ccmFile) {
+                    std::cerr << "Failed writing CCM RGB image: "
+                              << ccmPath << '\n';
+                    mapper.unmap();
+                    captureError = true;
+                    break;
+                }
+                std::cout << "Applied demonstration CCM; saved corrected RGB: "
+                          << ccmPath << " (" << demosaicedRgbBuffer.size()
+                          << " bytes)\n";
             }
 
             // Save the first converted frame as a binary PPM reference image.
