@@ -252,6 +252,22 @@ static bool rgb24ToRggb8(const uint8_t *rgb,
     return true;
 }
 
+/*
+ * Apply a configurable black-level offset to an 8-bit Bayer buffer.
+ * Values below the offset are clamped to zero.
+ *
+ * The default value used by this QEMU demonstration is not a sensor
+ * calibration value; real sensors require measured/calibrated offsets.
+ */
+static void applyBlackLevel(std::vector<uint8_t> &bayer, uint8_t blackLevel)
+{
+    for (uint8_t &sample : bayer) {
+        sample = sample > blackLevel
+                     ? static_cast<uint8_t>(sample - blackLevel)
+                     : 0;
+    }
+}
+
 class Capture
 {
 public:
@@ -351,6 +367,8 @@ private:
 
         std::vector<uint8_t> bayerBuffer;
         const size_t bayerSize = static_cast<size_t>(width) * height;
+
+        constexpr uint8_t kBlackLevel = 16;
 
         std::cout << "RGB output: " << width << "x" << height
                   << " RGB24, stride=" << rgbStride
@@ -531,6 +549,43 @@ private:
                           << " bytes)\n";
             }
 
+            // Apply black-level correction in place after preserving the
+            // uncorrected synthetic Bayer reference dump.
+            applyBlackLevel(bayerBuffer, kBlackLevel);
+
+            if (frameCount == 1) {
+                const char *correctedPath = "/tmp/isp-frame-rggb-blc.pgm";
+                std::ofstream correctedFile(correctedPath, std::ios::binary);
+
+                if (!correctedFile) {
+                    std::cerr << "Unable to open corrected Bayer dump: "
+                              << correctedPath << '\n';
+                    mapper.unmap();
+                    captureError = true;
+                    break;
+                }
+
+                correctedFile << "P5\n" << width << " " << height << "\n255\n";
+                correctedFile.write(
+                    reinterpret_cast<const char *>(bayerBuffer.data()),
+                    static_cast<std::streamsize>(bayerBuffer.size()));
+                correctedFile.close();
+
+                if (!correctedFile) {
+                    std::cerr << "Failed writing corrected Bayer dump: "
+                              << correctedPath << '\n';
+                    mapper.unmap();
+                    captureError = true;
+                    break;
+                }
+
+                std::cout << "Applied black-level correction: "
+                          << static_cast<unsigned int>(kBlackLevel)
+                          << " DN\n";
+                std::cout << "Saved BLC Bayer dump: " << correctedPath
+                          << " (" << bayerBuffer.size() << " bytes)\n";
+            }
+
             // Save the first converted frame as a binary PPM reference image.
             if (frameCount == 1) {
                 const char *snapshotPath = "/tmp/isp-frame.ppm";
@@ -574,12 +629,12 @@ private:
                           << static_cast<unsigned int>(rgbBuffer[0]) << ", "
                           << static_cast<unsigned int>(rgbBuffer[1]) << ", "
                           << static_cast<unsigned int>(rgbBuffer[2]) << ")"
-                          << " Bayer[0..3]: "
+                          << " Bayer-BLC[0..3]: "
                           << static_cast<unsigned int>(bayerBuffer[0]) << ", "
                           << static_cast<unsigned int>(bayerBuffer[1]) << ", "
                           << static_cast<unsigned int>(bayerBuffer[width]) << ", "
                           << static_cast<unsigned int>(bayerBuffer[width + 1])
-                          << " RGGB: OK\n";
+                          << " BLC(" << static_cast<unsigned int>(kBlackLevel) << "): OK\n";
             }
 
             // End CPU access and unmap before reusing the request.
