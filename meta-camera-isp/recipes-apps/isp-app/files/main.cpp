@@ -25,12 +25,14 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <string>
 #include <vector>
 
 using namespace libcamera;
@@ -919,8 +921,9 @@ static bool saveJpeg(const char *path,
 class Capture
 {
 public:
-    int run()
+    int run(unsigned int durationSeconds = 0)
     {
+        durationSeconds_ = durationSeconds;
         if (!runDemosaicSelfTest() || !runAwbSelfTest() ||
             !runCcmSelfTest() || !runGammaSelfTest())
             return -1;
@@ -953,7 +956,7 @@ public:
         dumpCameraControls(camera_->controls());
 
         std::cerr << "RUN: entering capture()\n";
-        int ret = capture();
+        int ret = capture(durationSeconds_);
         std::cerr << "RUN: capture() returned\n";
 
         std::cerr << "RUN: releasing camera\n";
@@ -971,7 +974,7 @@ public:
     }
 
 private:
-    int capture()
+    int capture(unsigned int durationSeconds)
     {
         auto config = camera_->generateConfiguration({ StreamRole::Viewfinder });
         if (!config) {
@@ -1087,12 +1090,24 @@ private:
             }
         }
 
-        std::cout << "Capturing 100 frames...\n";
+        if (durationSeconds == 0)
+            std::cout << "Capturing 100 frames...\n";
+        else
+            std::cout << "Capturing for " << durationSeconds
+                      << " seconds...\n";
+
         const auto startTime = std::chrono::steady_clock::now();
+        const auto duration = std::chrono::seconds(durationSeconds);
         unsigned int frameCount = 0;
         bool captureError = false;
 
-        while (frameCount < 100) {
+        const auto captureTimeRemaining = [&]() {
+            return durationSeconds == 0 ||
+                   std::chrono::steady_clock::now() - startTime < duration;
+        };
+
+        while ((durationSeconds == 0 && frameCount < 100) ||
+               (durationSeconds != 0 && captureTimeRemaining())) {
             Request *request = nullptr;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
@@ -1482,7 +1497,8 @@ private:
             // End CPU access and unmap before reusing the request.
             mapper.unmap();
 
-            if (frameCount < 100) {
+            if (captureTimeRemaining() &&
+                (durationSeconds != 0 || frameCount < 100)) {
                 request->reuse(Request::ReuseBuffers);
                 if (camera_->queueRequest(request)) {
                     std::cerr << "Failed to requeue request\n";
@@ -1521,7 +1537,10 @@ private:
         if (elapsed > 0)
             std::cout << "Average FPS: " << frameCount / elapsed << '\n';
 
-        return (!captureError && frameCount == 100) ? 0 : -1;
+        const bool completed = durationSeconds == 0
+                                   ? frameCount == 100
+                                   : elapsed >= durationSeconds;
+        return (!captureError && completed) ? 0 : -1;
     }
 
     void requestComplete(Request *request)
@@ -1533,6 +1552,7 @@ private:
         condition_.notify_one();
     }
 
+    unsigned int durationSeconds_ = 0;
     std::shared_ptr<Camera> camera_;
     std::vector<std::unique_ptr<Request>> requests_;
     std::mutex mutex_;
@@ -1540,8 +1560,23 @@ private:
     std::queue<Request *> completed_;
 };
 
-int main()
+int main(int argc, char *argv[])
 {
+    unsigned int durationSeconds = 0;
+    if (argc == 3 && std::string(argv[1]) == "--duration") {
+        char *end = nullptr;
+        const unsigned long parsed = std::strtoul(argv[2], &end, 10);
+        if (!end || *end != '\0' || parsed == 0 ||
+            parsed > std::numeric_limits<unsigned int>::max()) {
+            std::cerr << "Usage: isp-app [--duration SECONDS]\n";
+            return 2;
+        }
+        durationSeconds = static_cast<unsigned int>(parsed);
+    } else if (argc != 1) {
+        std::cerr << "Usage: isp-app [--duration SECONDS]\n";
+        return 2;
+    }
+
     if (std::signal(SIGUSR1, snapshotSignalHandler) == SIG_ERR) {
         std::cerr << "Failed to install SIGUSR1 snapshot handler\n";
         return 1;
@@ -1551,5 +1586,5 @@ int main()
               << "output: /tmp/isp-snapshot.jpg\n";
 
     Capture capture;
-    return capture.run();
+    return capture.run(durationSeconds);
 }
