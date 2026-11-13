@@ -847,10 +847,16 @@ static bool configureCameraControls(const std::shared_ptr<Camera> &camera,
  * JPEG encoding and file I/O happen later in the normal capture thread.
  */
 static volatile std::sig_atomic_t snapshotRequested = 0;
+static volatile std::sig_atomic_t shutdownRequested = 0;
 
 static void snapshotSignalHandler(int)
 {
     snapshotRequested = 1;
+}
+
+static void shutdownSignalHandler(int)
+{
+    shutdownRequested = 1;
 }
 
 struct JpegErrorManager {
@@ -1004,7 +1010,11 @@ public:
             "( appsrc name=source is-live=true format=time "
             "do-timestamp=true block=false "
             "! queue max-size-buffers=2 leaky=downstream "
-            "! videoconvert ! video/x-raw,format=I420 ! jpegenc quality=85 ! rtpjpegpay name=pay0 pt=26 )";
+            "! videoconvert "
+            // GStreamer colorimetry tuple: full range, BT.601 matrix/transfer,
+            // SMPTE 170M primaries (full-range JPEG-style YCbCr).
+            "! video/x-raw,format=I420,colorimetry=1:4:16:4 "
+            "! jpegenc quality=85 ! rtpjpegpay name=pay0 pt=26 )";
 
         gst_rtsp_media_factory_set_launch(factory, launch);
         gst_rtsp_media_factory_set_shared(factory, TRUE);
@@ -1116,6 +1126,7 @@ private:
         GstCaps *caps = gst_caps_new_simple(
             "video/x-raw",
             "format", G_TYPE_STRING, "RGB",
+            "colorimetry", G_TYPE_STRING, "sRGB",
             "width", G_TYPE_INT, static_cast<gint>(self->width_),
             "height", G_TYPE_INT, static_cast<gint>(self->height_),
             "framerate", GST_TYPE_FRACTION, 30, 1,
@@ -1153,9 +1164,10 @@ private:
 class Capture
 {
 public:
-    int run(unsigned int durationSeconds = 0)
+    int run(unsigned int durationSeconds = 0, bool continuousMode = false)
     {
         durationSeconds_ = durationSeconds;
+        continuousMode_ = continuousMode;
         if (!runDemosaicSelfTest() || !runAwbSelfTest() ||
             !runCcmSelfTest() || !runGammaSelfTest())
             return -1;
@@ -1188,7 +1200,7 @@ public:
         dumpCameraControls(camera_->controls());
 
         std::cerr << "RUN: entering capture()\n";
-        int ret = capture(durationSeconds_);
+        int ret = capture(durationSeconds_, continuousMode_);
         std::cerr << "RUN: capture() returned\n";
 
         std::cerr << "RUN: releasing camera\n";
@@ -1206,7 +1218,7 @@ public:
     }
 
 private:
-    int capture(unsigned int durationSeconds)
+    int capture(unsigned int durationSeconds, bool continuousMode)
     {
         auto config = camera_->generateConfiguration({ StreamRole::Viewfinder });
         if (!config) {
@@ -1328,7 +1340,9 @@ private:
             }
         }
 
-        if (durationSeconds == 0)
+        if (continuousMode)
+            std::cout << "Capturing continuously; send SIGINT or SIGTERM to stop...\n";
+        else if (durationSeconds == 0)
             std::cout << "Capturing 100 frames...\n";
         else
             std::cout << "Capturing for " << durationSeconds
@@ -1344,20 +1358,34 @@ private:
                    std::chrono::steady_clock::now() - startTime < duration;
         };
 
-        while ((durationSeconds == 0 && frameCount < 100) ||
-               (durationSeconds != 0 && captureTimeRemaining())) {
+        const auto shouldContinueCapture = [&]() {
+            if (shutdownRequested)
+                return false;
+            if (continuousMode)
+                return true;
+            return durationSeconds == 0
+                       ? frameCount < 100
+                       : captureTimeRemaining();
+        };
+
+        while (shouldContinueCapture()) {
             Request *request = nullptr;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 const bool ready = condition_.wait_for(
                     lock, std::chrono::seconds(5),
-                    [this] { return !completed_.empty(); });
+                    [this] { return !completed_.empty() || shutdownRequested; });
 
                 if (!ready) {
+                    if (shutdownRequested)
+                        break;
                     std::cerr << "Timeout waiting for completed request\n";
                     captureError = true;
                     break;
                 }
+
+                if (completed_.empty() && shutdownRequested)
+                    break;
 
                 request = completed_.front();
                 completed_.pop();
@@ -1748,8 +1776,7 @@ private:
             // End CPU access and unmap before reusing the request.
             mapper.unmap();
 
-            if (captureTimeRemaining() &&
-                (durationSeconds != 0 || frameCount < 100)) {
+            if (shouldContinueCapture()) {
                 request->reuse(Request::ReuseBuffers);
                 if (camera_->queueRequest(request)) {
                     std::cerr << "Failed to requeue request\n";
@@ -1788,9 +1815,11 @@ private:
         if (elapsed > 0)
             std::cout << "Average FPS: " << frameCount / elapsed << '\n';
 
-        const bool completed = durationSeconds == 0
-                                   ? frameCount == 100
-                                   : elapsed >= durationSeconds;
+        const bool completed = shutdownRequested ||
+            (continuousMode ? false
+                            : durationSeconds == 0
+                                  ? frameCount == 100
+                                  : elapsed >= durationSeconds);
         return (!captureError && completed) ? 0 : -1;
     }
 
@@ -1804,6 +1833,7 @@ private:
     }
 
     unsigned int durationSeconds_ = 0;
+    bool continuousMode_ = false;
     std::shared_ptr<Camera> camera_;
     std::vector<std::unique_ptr<Request>> requests_;
     std::mutex mutex_;
@@ -1814,17 +1844,21 @@ private:
 int main(int argc, char *argv[])
 {
     unsigned int durationSeconds = 0;
-    if (argc == 3 && std::string(argv[1]) == "--duration") {
+    bool continuousMode = false;
+
+    if (argc == 2 && std::string(argv[1]) == "--continuous") {
+        continuousMode = true;
+    } else if (argc == 3 && std::string(argv[1]) == "--duration") {
         char *end = nullptr;
         const unsigned long parsed = std::strtoul(argv[2], &end, 10);
         if (!end || *end != '\0' || parsed == 0 ||
             parsed > std::numeric_limits<unsigned int>::max()) {
-            std::cerr << "Usage: isp-app [--duration SECONDS]\n";
+            std::cerr << "Usage: isp-app [--duration SECONDS | --continuous]\n";
             return 2;
         }
         durationSeconds = static_cast<unsigned int>(parsed);
     } else if (argc != 1) {
-        std::cerr << "Usage: isp-app [--duration SECONDS]\n";
+        std::cerr << "Usage: isp-app [--duration SECONDS | --continuous]\n";
         return 2;
     }
 
@@ -1832,10 +1866,17 @@ int main(int argc, char *argv[])
         std::cerr << "Failed to install SIGUSR1 snapshot handler\n";
         return 1;
     }
+    if (std::signal(SIGINT, shutdownSignalHandler) == SIG_ERR ||
+        std::signal(SIGTERM, shutdownSignalHandler) == SIG_ERR) {
+        std::cerr << "Failed to install SIGINT/SIGTERM shutdown handlers\n";
+        return 1;
+    }
 
     std::cout << "Snapshot trigger: kill -USR1 <isp-app-pid>; "
               << "outputs: /tmp/isp-snapshot.png and /tmp/isp-snapshot.jpg\n";
+    if (continuousMode)
+        std::cout << "Continuous mode: send SIGINT or SIGTERM for graceful shutdown\n";
 
     Capture capture;
-    return capture.run(durationSeconds);
+    return capture.run(durationSeconds, continuousMode);
 }

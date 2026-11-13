@@ -1,15 +1,13 @@
-
 [Unit]
 Description=Libcamera ISP Application
 After=local-fs.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/isp-app --duration 600
+ExecStart=/usr/bin/isp-app --continuous
 Restart=on-failure
 RestartSec=5
 User=root
 
 [Install]
 WantedBy=multi-user.target
-
