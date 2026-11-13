@@ -1,0 +1,10 @@
+Camera ISP Application Stability Test
+=====================================
+Test duration: 600.615 seconds
+Frames processed: 890
+Application average FPS: 1.48181
+Test result: Application completed the 10-minute run.
+
+Note:
+The application FPS is measured throughput, not the configured
+30 FPS stream frame rate.

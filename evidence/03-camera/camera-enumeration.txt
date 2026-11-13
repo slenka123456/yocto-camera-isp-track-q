@@ -1,0 +1,5 @@
+Available cameras:
+1: Internal front camera (Virtual0)
+2: Internal back camera (Virtual1)
+3: Internal front camera (Virtual2)
+4: Internal front camera (Virtual3)

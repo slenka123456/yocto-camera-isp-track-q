@@ -1,0 +1,20 @@
+● isp-app.service - Libcamera ISP Application
+     Loaded: loaded (/usr/lib/systemd/system/isp-app.service; enabled; preset: enabled)
+     Active: active (running) since Fri 2026-11-13 11:01:32 UTC; 2min 30s ago
+   Main PID: 195 (isp-app)
+      Tasks: 4 (limit: 2376)
+     Memory: 70.2M (peak: 70.6M)
+        CPU: 2min 49.439s
+     CGroup: /system.slice/isp-app.service
+             └─195 /usr/bin/isp-app --continuous
+
+Nov 13 11:01:32 qemuarm64 isp-app[195]: ---------------------------
+Nov 13 11:01:32 qemuarm64 isp-app[195]: FaceDetectMode: [0..0]
+Nov 13 11:01:32 qemuarm64 isp-app[195]: FrameDurationLimits: [16666..33333]
+Nov 13 11:01:32 qemuarm64 isp-app[195]: Total advertised controls: 2
+Nov 13 11:01:32 qemuarm64 isp-app[195]: RUN: entering capture()
+Nov 13 11:01:32 qemuarm64 isp-app[195]: Configured stream: 1920x1080-NV12
+Nov 13 11:01:32 qemuarm64 isp-app[195]: [0:00:08.553398480] [195]  INFO Camera camera.cpp:1202 configuring streams: (0) 1920x1080-NV12
+Nov 13 11:01:33 qemuarm64 isp-app[195]: RTSP MJPEG stream: rtsp://<qemu-ip>:8554/isp
+Nov 13 11:01:33 qemuarm64 isp-app[195]: RGB output: 1920x1080 RGB24, stride=5760, size=6220800 bytes
+Nov 13 11:01:33 qemuarm64 isp-app[195]: [0:00:08.847465952] [204]  WARN Formats formats.cpp:1079 Invalid plane index, stride is zero

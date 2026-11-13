@@ -1,0 +1,6 @@
+Yocto build: Camera ISP Track Q
+Yocto release: Scarthgap 5.0 LTS
+Target: qemuarm64
+Build configuration: kas/isp-qemu.yml
+Build status: Previously completed successfully
+Fri Nov 13 11:07:41 AM UTC 2026

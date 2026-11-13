@@ -1,0 +1,13 @@
+
+# Yocto build output and external layers
+build/
+poky/
+meta-openembedded/
+
+# Temporary logs
+*.log
+log.txt
+
+# Intermediate ISP frames
+isp-frame-*.ppm
+isp-frame-*.pgm

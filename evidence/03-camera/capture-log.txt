@@ -1,0 +1,16 @@
+[0:02:57.530357639] [241] [1;33m WARN [1;37mIPAManager [1;34mipa_manager.cpp:148 [0mNo IPA found in '/usr/lib/libcamera'
+[0:02:57.536263993] [241] [1;32m INFO [1;37mCamera [1;34mcamera_manager.cpp:327 [0mlibcamera v0.4.0+dirty (2026-11-12T19:06:22UTC)
+Using camera Virtual0 as cam0
+[0:02:57.589511670] [241] [1;32m INFO [1;37mCamera [1;34mcamera.cpp:1202 [0mconfiguring streams: (0) 1920x1080-NV12
+[0:02:57.688803762] [242] [1;33m WARN [1;37mFormats [1;34mformats.cpp:1079 [0mInvalid plane index, stride is zero
+cam0: Capture 5 frames
+177.748455 (0.00 fps) cam0-stream0 seq: 000000 bytesused: 2073600/1036800/0
+	SensorTimestamp = 177748455952
+177.855791 (9.32 fps) cam0-stream0 seq: 000001 bytesused: 2073600/1036800/0
+	SensorTimestamp = 177855791060
+177.973691 (8.48 fps) cam0-stream0 seq: 000002 bytesused: 2073600/1036800/0
+	SensorTimestamp = 177973691439
+178.077344 (9.65 fps) cam0-stream0 seq: 000003 bytesused: 2073600/1036800/0
+	SensorTimestamp = 178077344864
+178.172010 (10.56 fps) cam0-stream0 seq: 000004 bytesused: 2073600/1036800/0
+	SensorTimestamp = 178172010084

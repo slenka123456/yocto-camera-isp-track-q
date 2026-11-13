@@ -1,0 +1,9 @@
+Memory Observation Summary
+==========================
+Process: isp-app
+Observed VmSize: approximately 875212 kB
+Observed VmRSS: approximately 51140 kB
+Observed VmHWM: approximately 51140 kB
+
+Memory remained stable during the recorded observation period.
+This is an observation, not a formal proof of absence of memory leaks.
