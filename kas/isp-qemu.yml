@@ -1,0 +1,29 @@
+header:
+  version: 14
+
+machine: qemuarm64
+distro: isp-qemu
+
+target:
+  - isp-image
+
+repos:
+  poky:
+    url: https://git.yoctoproject.org/poky
+    branch: scarthgap
+    layers:
+      meta:
+      meta-poky:
+    
+  meta-camera-isp:
+    path: meta-camera-isp
+    layers:
+        .:
+
+  meta-openembedded:
+    url: https://git.openembedded.org/meta-openembedded
+    branch: scarthgap
+    layers:
+      meta-oe:
+      meta-python:
+      meta-multimedia:

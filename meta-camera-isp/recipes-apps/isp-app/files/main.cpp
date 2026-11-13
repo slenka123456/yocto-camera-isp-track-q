@@ -18,6 +18,11 @@
 #include <csignal>
 #include <cstdio>
 #include <jpeglib.h>
+#include <png.h>
+
+#include <gst/gst.h>
+#include <gst/app/gstappsrc.h>
+#include <gst/rtsp-server/rtsp-server.h>
 #include <setjmp.h>
 #include <array>
 #include <cmath>
@@ -33,6 +38,7 @@
 #include <mutex>
 #include <queue>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace libcamera;
@@ -918,6 +924,232 @@ static bool saveJpeg(const char *path,
     return writeOk;
 }
 
+
+static bool savePng(const char *path,
+                    const uint8_t *rgb,
+                    unsigned int width,
+                    unsigned int height,
+                    size_t rgbStride)
+{
+    if (!path || !rgb || width == 0 || height == 0 ||
+        rgbStride < static_cast<size_t>(width) * 3 ||
+        rgbStride > static_cast<size_t>(std::numeric_limits<png_int_32>::max()))
+        return false;
+
+    png_image image{};
+    image.version = PNG_IMAGE_VERSION;
+    image.width = width;
+    image.height = height;
+    image.format = PNG_FORMAT_RGB;
+
+    const bool ok = png_image_write_to_file(
+        &image, path, 0, rgb, static_cast<png_int_32>(rgbStride), nullptr);
+
+    if (!ok) {
+        std::cerr << "PNG: encoding failed for " << path << ": "
+                  << image.message << '\n';
+        png_image_free(&image);
+    }
+    return ok;
+}
+
+/*
+ * MJPEG RTSP output. Each frame is copied into a GStreamer-owned buffer;
+ * camera DMA-BUF memory is never retained by the streaming path.
+ */
+class RtspStreamer
+{
+public:
+    RtspStreamer() = default;
+    RtspStreamer(const RtspStreamer &) = delete;
+    RtspStreamer &operator=(const RtspStreamer &) = delete;
+
+    ~RtspStreamer() { stop(); }
+
+    bool start(unsigned int width, unsigned int height)
+    {
+        if (running_)
+            return true;
+
+        width_ = width;
+        height_ = height;
+        gst_init(nullptr, nullptr);
+
+        loop_ = g_main_loop_new(nullptr, FALSE);
+        if (!loop_) {
+            std::cerr << "RTSP: failed to create GLib main loop\n";
+            return false;
+        }
+
+        server_ = gst_rtsp_server_new();
+        if (!server_) {
+            std::cerr << "RTSP: failed to create server\n";
+            stop();
+            return false;
+        }
+        g_object_set(server_, "service", "8554", nullptr);
+
+        GstRTSPMountPoints *mounts =
+            gst_rtsp_server_get_mount_points(server_);
+        GstRTSPMediaFactory *factory = gst_rtsp_media_factory_new();
+        if (!mounts || !factory) {
+            std::cerr << "RTSP: failed to create mount points or factory\n";
+            if (mounts) g_object_unref(mounts);
+            if (factory) g_object_unref(factory);
+            stop();
+            return false;
+        }
+
+        const char *launch =
+            "( appsrc name=source is-live=true format=time "
+            "do-timestamp=true block=false "
+            "! queue max-size-buffers=2 leaky=downstream "
+            "! videoconvert ! video/x-raw,format=I420 ! jpegenc quality=85 ! rtpjpegpay name=pay0 pt=26 )";
+
+        gst_rtsp_media_factory_set_launch(factory, launch);
+        gst_rtsp_media_factory_set_shared(factory, TRUE);
+        g_signal_connect(factory, "media-configure",
+                         G_CALLBACK(onMediaConfigure), this);
+        gst_rtsp_mount_points_add_factory(mounts, "/isp", factory);
+        g_object_unref(mounts);
+
+        attachId_ = gst_rtsp_server_attach(server_, nullptr);
+        if (attachId_ == 0) {
+            std::cerr << "RTSP: failed to attach server on port 8554\n";
+            stop();
+            return false;
+        }
+
+        loopThread_ = std::thread([this]() { g_main_loop_run(loop_); });
+        running_ = true;
+        std::cout << "RTSP MJPEG stream: rtsp://<qemu-ip>:8554/isp\n";
+        return true;
+    }
+
+    void pushFrame(const uint8_t *rgb, size_t size)
+    {
+        if (!rgb || size == 0)
+            return;
+
+        std::lock_guard<std::mutex> lock(sourceMutex_);
+        if (!appsrc_)
+            return;
+
+        GstBuffer *buffer = gst_buffer_new_allocate(nullptr, size, nullptr);
+        if (!buffer) {
+            std::cerr << "RTSP: failed to allocate frame buffer\n";
+            return;
+        }
+        if (gst_buffer_fill(buffer, 0, rgb, size) != size) {
+            std::cerr << "RTSP: incomplete frame copy\n";
+            gst_buffer_unref(buffer);
+            return;
+        }
+
+        const GstFlowReturn result = gst_app_src_push_buffer(appsrc_, buffer);
+        if (result != GST_FLOW_OK && result != GST_FLOW_FLUSHING &&
+            result != GST_FLOW_EOS) {
+            std::cerr << "RTSP: appsrc push failed: "
+                      << gst_flow_get_name(result) << '\n';
+        }
+    }
+
+    void stop()
+    {
+        {
+            std::lock_guard<std::mutex> lock(sourceMutex_);
+            if (appsrc_) {
+                gst_object_unref(appsrc_);
+                appsrc_ = nullptr;
+            }
+        }
+
+        if (loop_)
+            g_main_loop_quit(loop_);
+        if (loopThread_.joinable())
+            loopThread_.join();
+
+        if (attachId_ != 0) {
+            g_source_remove(attachId_);
+            attachId_ = 0;
+        }
+        if (server_) {
+            g_object_unref(server_);
+            server_ = nullptr;
+        }
+        if (loop_) {
+            g_main_loop_unref(loop_);
+            loop_ = nullptr;
+        }
+        attachId_ = 0;
+        running_ = false;
+    }
+
+private:
+    static void onMediaUnprepared(GstRTSPMedia *, gpointer userData)
+    {
+        auto *self = static_cast<RtspStreamer *>(userData);
+        std::lock_guard<std::mutex> lock(self->sourceMutex_);
+        if (self->appsrc_) {
+            gst_object_unref(self->appsrc_);
+            self->appsrc_ = nullptr;
+        }
+    }
+
+    static void onMediaConfigure(GstRTSPMediaFactory *,
+                                 GstRTSPMedia *media,
+                                 gpointer userData)
+    {
+        auto *self = static_cast<RtspStreamer *>(userData);
+        GstElement *pipeline = gst_rtsp_media_get_element(media);
+        if (!pipeline)
+            return;
+
+        GstElement *source =
+            gst_bin_get_by_name_recurse_up(GST_BIN(pipeline), "source");
+        if (!source) {
+            std::cerr << "RTSP: appsrc element not found\n";
+            gst_object_unref(pipeline);
+            return;
+        }
+
+        GstCaps *caps = gst_caps_new_simple(
+            "video/x-raw",
+            "format", G_TYPE_STRING, "RGB",
+            "width", G_TYPE_INT, static_cast<gint>(self->width_),
+            "height", G_TYPE_INT, static_cast<gint>(self->height_),
+            "framerate", GST_TYPE_FRACTION, 30, 1,
+            nullptr);
+        gst_app_src_set_caps(GST_APP_SRC(source), caps);
+        gst_caps_unref(caps);
+
+        const guint64 frameBytes =
+            static_cast<guint64>(self->width_) * self->height_ * 3;
+        g_object_set(source, "max-bytes", frameBytes * 2,
+                     "block", FALSE, nullptr);
+
+        {
+            std::lock_guard<std::mutex> lock(self->sourceMutex_);
+            if (self->appsrc_)
+                gst_object_unref(self->appsrc_);
+            self->appsrc_ = GST_APP_SRC(source); // retains get_by_name ref
+            g_signal_connect(media, "unprepared",
+                             G_CALLBACK(onMediaUnprepared), self);
+        }
+        gst_object_unref(pipeline);
+    }
+
+    unsigned int width_ = 0;
+    unsigned int height_ = 0;
+    GMainLoop *loop_ = nullptr;
+    GstRTSPServer *server_ = nullptr;
+    guint attachId_ = 0;
+    std::thread loopThread_;
+    std::mutex sourceMutex_;
+    GstAppSrc *appsrc_ = nullptr;
+    bool running_ = false;
+};
+
 class Capture
 {
 public:
@@ -1024,6 +1256,12 @@ private:
         std::vector<uint8_t> rgbBuffer(rgbSize);
 
         std::vector<uint8_t> demosaicedRgbBuffer(rgbSize);
+
+        RtspStreamer rtsp;
+        if (!rtsp.start(width, height)) {
+            std::cerr << "Failed to start RTSP MJPEG server\n";
+            return -1;
+        }
 
         std::vector<uint8_t> bayerBuffer;
         const size_t bayerSize = static_cast<size_t>(width) * height;
@@ -1426,10 +1664,20 @@ private:
              */
             if (snapshotRequested) {
                 snapshotRequested = 0;
-                const char *snapshotPath = "/tmp/isp-snapshot.jpg";
-                if (saveJpeg(snapshotPath, demosaicedRgbBuffer.data(),
+                const char *pngPath = "/tmp/isp-snapshot.png";
+                const char *jpegPath = "/tmp/isp-snapshot.jpg";
+
+                if (savePng(pngPath, demosaicedRgbBuffer.data(),
+                            width, height, rgbStride)) {
+                    std::cout << "Saved PNG snapshot: " << pngPath
+                              << " (" << width << "x" << height << ")\n";
+                } else {
+                    std::cerr << "Failed to save PNG snapshot\n";
+                }
+
+                if (saveJpeg(jpegPath, demosaicedRgbBuffer.data(),
                              width, height, rgbStride)) {
-                    std::cout << "Saved JPEG snapshot: " << snapshotPath
+                    std::cout << "Saved JPEG snapshot: " << jpegPath
                               << " (" << width << "x" << height
                               << ", quality=90)\n";
                 } else {
@@ -1492,7 +1740,10 @@ private:
                           << static_cast<unsigned int>(demosaicedRgbBuffer[0]) << ", "
                           << static_cast<unsigned int>(demosaicedRgbBuffer[1]) << ", "
                           << static_cast<unsigned int>(demosaicedRgbBuffer[2]) << ")\n";
-            }
+            }            // Copy final gamma-corrected RGB into GStreamer-owned memory.
+            rtsp.pushFrame(demosaicedRgbBuffer.data(), rgbSize);
+
+
 
             // End CPU access and unmap before reusing the request.
             mapper.unmap();
@@ -1583,7 +1834,7 @@ int main(int argc, char *argv[])
     }
 
     std::cout << "Snapshot trigger: kill -USR1 <isp-app-pid>; "
-              << "output: /tmp/isp-snapshot.jpg\n";
+              << "outputs: /tmp/isp-snapshot.png and /tmp/isp-snapshot.jpg\n";
 
     Capture capture;
     return capture.run(durationSeconds);

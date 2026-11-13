@@ -1,0 +1,116 @@
+--- a/src/libcamera/pipeline/virtual/virtual.cpp
++++ b/src/libcamera/pipeline/virtual/virtual.cpp
+@@ -285,9 +285,13 @@
+ 	return dmaBufAllocator_.exportBuffers(config.bufferCount, planeSizes, buffers);
+ }
+ 
+-int PipelineHandlerVirtual::start([[maybe_unused]] Camera *camera,
++int PipelineHandlerVirtual::start(Camera *camera,
+ 				  [[maybe_unused]] const ControlList *controls)
+ {
++	VirtualCameraData *data = cameraData(camera);
++	for (auto &streamConfig : data->streamConfigs_)
++		streamConfig.sequence = 0;
++
+ 	return 0;
+ }
+ 
+@@ -299,6 +303,7 @@
+ 					       Request *request)
+ {
+ 	VirtualCameraData *data = cameraData(camera);
++	const uint64_t timestamp = currentTimestamp();
+ 
+ 	for (auto const &[stream, buffer] : request->buffers()) {
+ 		bool found = false;
+@@ -306,9 +311,33 @@
+ 		for (auto &streamConfig : data->streamConfigs_) {
+ 			if (stream == &streamConfig.stream) {
+ 				found = true;
+-				if (streamConfig.frameGenerator->generateFrame(
+-					    stream->configuration().size, buffer))
+-					buffer->_d()->cancel();
++				int ret = streamConfig.frameGenerator->generateFrame(
++					stream->configuration().size, buffer);
++
++				FrameMetadata &metadata = buffer->_d()->metadata();
++				metadata.sequence = streamConfig.sequence++;
++				metadata.timestamp = timestamp;
++
++				auto metadataPlanes = metadata.planes();
++				const auto &bufferPlanes = buffer->planes();
++
++				if (ret || metadataPlanes.size() != bufferPlanes.size()) {
++					metadata.status = FrameMetadata::FrameError;
++					for (auto &plane : metadataPlanes)
++						plane.bytesused = 0;
++
++					if (ret)
++						LOG(Virtual, Error)
++							<< "Failed to generate frame: " << ret;
++					else
++						LOG(Virtual, Error)
++							<< "Frame buffer metadata plane count mismatch";
++				} else {
++					for (size_t i = 0; i < bufferPlanes.size(); ++i)
++						metadataPlanes[i].bytesused = bufferPlanes[i].length;
++
++					metadata.status = FrameMetadata::FrameSuccess;
++				}
+ 
+ 				completeBuffer(request, buffer);
+ 				break;
+@@ -317,7 +346,7 @@
+ 		ASSERT(found);
+ 	}
+ 
+-	request->metadata().set(controls::SensorTimestamp, currentTimestamp());
++	request->metadata().set(controls::SensorTimestamp, timestamp);
+ 	completeRequest(request);
+ 
+ 	return 0;
+--- a/src/libcamera/pipeline/virtual/virtual.h
++++ b/src/libcamera/pipeline/virtual/virtual.h
+@@ -37,6 +37,7 @@
+ 	struct StreamConfig {
+ 		Stream stream;
+ 		std::unique_ptr<FrameGenerator> frameGenerator;
++		unsigned int sequence = 0;
+ 	};
+ 	/* The config file is parsed to the Configuration struct */
+ 	struct Configuration {
+--- a/src/libcamera/pipeline/virtual/image_frame_generator.cpp
++++ b/src/libcamera/pipeline/virtual/image_frame_generator.cpp
+@@ -6,6 +6,8 @@
+  */
+ 
+ #include "image_frame_generator.h"
++
++#include <errno.h>
+ 
+ #include <string>
+ 
+@@ -129,7 +131,23 @@
+ 
+ 	MappedFrameBuffer mappedFrameBuffer(buffer, MappedFrameBuffer::MapFlag::Write);
+ 
++	if (!mappedFrameBuffer.isValid()) {
++		LOG(Virtual, Error)
++			<< "Failed to map frame buffer: "
++			<< mappedFrameBuffer.error();
++		return mappedFrameBuffer.error();
++	}
++
+ 	auto planes = mappedFrameBuffer.planes();
++	const size_t ySize = static_cast<size_t>(size.width) * size.height;
++	const size_t uvSize = ySize / 2;
++
++	if (planes.size() != 2 ||
++	    planes[0].size() < ySize ||
++	    planes[1].size() < uvSize) {
++		LOG(Virtual, Error) << "Invalid NV12 frame buffer plane layout";
++		return -EINVAL;
++	}
+ 
+ 	/* Loop only around the number of images available */
+ 	frameIndex_ %= imageFrameDatas_.size();
