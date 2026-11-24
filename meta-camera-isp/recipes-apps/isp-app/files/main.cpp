@@ -41,9 +41,128 @@
 #include <queue>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 using namespace libcamera;
+
+static double elapsedMilliseconds(
+    const std::chrono::steady_clock::time_point &start,
+    const std::chrono::steady_clock::time_point &end);
+
+/*
+ * Bounded duration statistics. All samples contribute to the running mean;
+ * the first kMaxSamples are retained for percentile reporting so diagnostics
+ * do not create unbounded memory growth during long-running capture.
+ */
+class DurationStats
+{
+public:
+    DurationStats() { samples_.reserve(kMaxSamples); }
+
+    void add(double milliseconds)
+    {
+        sumMs_ += milliseconds;
+        ++count_;
+        if (samples_.size() < kMaxSamples)
+            samples_.push_back(milliseconds);
+    }
+
+    uint64_t count() const { return count_; }
+
+    void print(const char *label) const
+    {
+        std::cout << label << ": ";
+        if (count_ == 0) {
+            std::cout << "no samples\n";
+            return;
+        }
+
+        std::vector<double> sorted = samples_;
+        std::sort(sorted.begin(), sorted.end());
+        const auto percentile = [&sorted](double p) {
+            if (sorted.empty())
+                return 0.0;
+            const size_t index = static_cast<size_t>(
+                std::ceil(p * static_cast<double>(sorted.size())) - 1.0);
+            return sorted[std::min(index, sorted.size() - 1)];
+        };
+
+        std::cout << "avg=" << (sumMs_ / static_cast<double>(count_))
+                  << " ms, p50=" << percentile(0.50)
+                  << " ms, p95=" << percentile(0.95)
+                  << " ms, samples=" << count_;
+        if (samples_.size() < count_)
+            std::cout << " (percentiles from first " << samples_.size() << ")";
+        std::cout << '\n';
+    }
+
+private:
+    static constexpr size_t kMaxSamples = 8192;
+    uint64_t count_ = 0;
+    double sumMs_ = 0.0;
+    std::vector<double> samples_;
+};
+
+struct RuntimeFrameTimings {
+    double completionQueueWaitMs = 0.0;
+    double dmaBufSyncStartMs = 0.0;
+    double dmaBufSyncEndMs = 0.0;
+    double rtspLockWaitMs = 0.0;
+    double rtspAllocateMs = 0.0;
+    double rtspCopyMs = 0.0;
+    double rtspPushMs = 0.0;
+    double requestRequeueMs = 0.0;
+    double frameServiceMs = 0.0;
+    bool requeueAttempted = false;
+    bool rtspActive = false;
+};
+
+class RuntimeTimingAccumulator
+{
+public:
+    void add(const RuntimeFrameTimings &t)
+    {
+        completionQueueWait_.add(t.completionQueueWaitMs);
+        dmaBufSyncStart_.add(t.dmaBufSyncStartMs);
+        dmaBufSyncEnd_.add(t.dmaBufSyncEndMs);
+        if (t.rtspActive) {
+            rtspLockWait_.add(t.rtspLockWaitMs);
+            rtspAllocate_.add(t.rtspAllocateMs);
+            rtspCopy_.add(t.rtspCopyMs);
+            rtspPush_.add(t.rtspPushMs);
+        }
+        if (t.requeueAttempted)
+            requestRequeue_.add(t.requestRequeueMs);
+        frameService_.add(t.frameServiceMs);
+    }
+
+    void print() const
+    {
+        std::cout << "\nCapture / memory / output timing summary\n"
+                  << "----------------------------------------\n";
+        completionQueueWait_.print("Completed-request queue wait");
+        dmaBufSyncStart_.print("DMA-BUF CPU sync START");
+        dmaBufSyncEnd_.print("DMA-BUF CPU sync END");
+        rtspLockWait_.print("RTSP source-lock wait");
+        rtspAllocate_.print("GStreamer buffer allocation");
+        rtspCopy_.print("GStreamer RGB copy");
+        rtspPush_.print("appsrc push call");
+        requestRequeue_.print("Request reuse + requeue");
+        frameService_.print("Dequeued-to-output-complete frame service");
+    }
+
+private:
+    DurationStats completionQueueWait_;
+    DurationStats dmaBufSyncStart_;
+    DurationStats dmaBufSyncEnd_;
+    DurationStats rtspLockWait_;
+    DurationStats rtspAllocate_;
+    DurationStats rtspCopy_;
+    DurationStats rtspPush_;
+    DurationStats requestRequeue_;
+    DurationStats frameService_;
+};
 
 class FrameBufferMapper
 {
@@ -54,37 +173,42 @@ public:
 
     ~FrameBufferMapper() { unmap(); }
 
-    bool mapForRead(FrameBuffer *buffer)
+    /* Map the FrameBuffer planes once for the lifetime of the allocator. */
+    bool mapOnce(FrameBuffer *buffer, double *mappingMs = nullptr)
     {
-        unmap();
+        const auto started = std::chrono::steady_clock::now();
+        if (mappingMs)
+            *mappingMs = 0.0;
 
         if (!buffer) {
             std::cerr << "Mapper: null FrameBuffer\n";
             return false;
         }
+        if (mappedBuffer_ == buffer && !mappings_.empty())
+            return true;
+        if (mappedBuffer_ || !mappings_.empty()) {
+            std::cerr << "Mapper: refusing to remap an already initialized object\n";
+            return false;
+        }
 
         const auto &planes = buffer->planes();
-        const auto &metadataPlanes = buffer->metadata().planes();
-
-        if (planes.size() < 2 || metadataPlanes.size() < 2) {
+        if (planes.size() < 2) {
             std::cerr << "Mapper: expected at least two NV12 planes; got "
-                      << planes.size() << " buffer planes and "
-                      << metadataPlanes.size() << " metadata planes\n";
+                      << planes.size() << " buffer planes\n";
             return false;
         }
 
         const long pageSize = sysconf(_SC_PAGESIZE);
-        if (pageSize <= 0) {
-            std::cerr << "Mapper: unable to determine page size\n";
+        if (pageSize <= 0 ||
+            (static_cast<unsigned long>(pageSize) &
+             (static_cast<unsigned long>(pageSize) - 1UL)) != 0) {
+            std::cerr << "Mapper: invalid system page size\n";
             return false;
         }
-
         const uint64_t pageMask = static_cast<uint64_t>(pageSize) - 1;
 
-        // Map the Y and UV planes. Ignore any extra zero-length plane.
         for (unsigned int i = 0; i < 2; ++i) {
             const FrameBuffer::Plane &plane = planes[i];
-
             if (!plane.fd.isValid() || plane.fd.get() < 0 ||
                 plane.length == 0 ||
                 plane.offset == FrameBuffer::Plane::kInvalidOffset) {
@@ -94,19 +218,16 @@ public:
                 return false;
             }
 
-            if (metadataPlanes[i].bytesused > plane.length) {
-                std::cerr << "Mapper: bytesused exceeds allocation for plane "
-                          << i << " (bytesused=" << metadataPlanes[i].bytesused
-                          << ", length=" << plane.length << ")\n";
-                unmap();
-                return false;
-            }
-
             const uint64_t planeOffset = plane.offset;
             const uint64_t alignedOffset = planeOffset & ~pageMask;
             const uint64_t delta = planeOffset - alignedOffset;
+            if (delta > std::numeric_limits<uint64_t>::max() - plane.length) {
+                std::cerr << "Mapper: mapping length overflow for plane "
+                          << i << '\n';
+                unmap();
+                return false;
+            }
             const uint64_t mapLength = delta + plane.length;
-
             if (mapLength > std::numeric_limits<size_t>::max() ||
                 alignedOffset >
                     static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
@@ -129,34 +250,71 @@ public:
                 address,
                 static_cast<size_t>(mapLength),
                 static_cast<const uint8_t *>(address) + delta,
-                metadataPlanes[i].bytesused
+                plane.length,
+                0
             });
 
-            // DMA_BUF_IOCTL_SYNC is per DMA-BUF object, not per plane.
+            // DMA_BUF_IOCTL_SYNC is issued once per distinct DMA-BUF FD.
             const int fd = plane.fd.get();
-            bool found = false;
-            for (int existing : syncFds_) {
-                if (existing == fd) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found)
+            if (std::find(syncFds_.begin(), syncFds_.end(), fd) ==
+                syncFds_.end())
                 syncFds_.push_back(fd);
         }
 
+        mappedBuffer_ = buffer;
+        if (mappingMs)
+            *mappingMs = elapsedMilliseconds(started,
+                                              std::chrono::steady_clock::now());
+        return true;
+    }
+
+    /* Begin a CPU read phase and refresh per-frame bytesused metadata. */
+    bool beginCpuRead(FrameBuffer *buffer, double *syncMs = nullptr)
+    {
+        if (syncMs)
+            *syncMs = 0.0;
+        if (!buffer || buffer != mappedBuffer_ || mappings_.size() < 2) {
+            std::cerr << "Mapper: beginCpuRead called for an unmapped buffer\n";
+            return false;
+        }
+        if (cpuReadActive_) {
+            std::cerr << "Mapper: CPU read access is already active\n";
+            return false;
+        }
+
+        const auto &metadataPlanes = buffer->metadata().planes();
+        if (metadataPlanes.size() < 2) {
+            std::cerr << "Mapper: expected two NV12 metadata planes; got "
+                      << metadataPlanes.size() << '\n';
+            return false;
+        }
+        for (unsigned int i = 0; i < 2; ++i) {
+            if (metadataPlanes[i].bytesused > mappings_[i].planeLength) {
+                std::cerr << "Mapper: bytesused exceeds allocation for plane "
+                          << i << " (bytesused=" << metadataPlanes[i].bytesused
+                          << ", length=" << mappings_[i].planeLength << ")\n";
+                return false;
+            }
+            mappings_[i].bytesUsed = metadataPlanes[i].bytesused;
+        }
+
+        const auto started = std::chrono::steady_clock::now();
+        cpuReadActive_ = true;
         for (int fd : syncFds_) {
             if (!syncDmaBuf(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ)) {
                 std::cerr << "Mapper: DMA_BUF_SYNC_START failed: "
                           << std::strerror(errno) << '\n';
-                endCpuAccess();
-                unmapMappings();
-                syncFds_.clear();
+                endCpuRead(nullptr);
+                if (syncMs)
+                    *syncMs = elapsedMilliseconds(started,
+                                                  std::chrono::steady_clock::now());
                 return false;
             }
             syncedFds_.push_back(fd);
         }
-
+        if (syncMs)
+            *syncMs = elapsedMilliseconds(started,
+                                          std::chrono::steady_clock::now());
         return true;
     }
 
@@ -170,11 +328,44 @@ public:
         return index < mappings_.size() ? mappings_[index].bytesUsed : 0;
     }
 
+    /* End CPU access but keep the virtual mappings for subsequent frames. */
+    bool endCpuRead(double *syncMs = nullptr)
+    {
+        if (syncMs)
+            *syncMs = 0.0;
+        if (!cpuReadActive_)
+            return true;
+
+        const auto started = std::chrono::steady_clock::now();
+        bool success = true;
+        for (auto it = syncedFds_.rbegin(); it != syncedFds_.rend(); ++it) {
+            if (!syncDmaBuf(*it, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ)) {
+                std::cerr << "Mapper: DMA_BUF_SYNC_END failed: "
+                          << std::strerror(errno) << '\n';
+                success = false;
+            }
+        }
+        syncedFds_.clear();
+        cpuReadActive_ = false;
+        if (syncMs)
+            *syncMs = elapsedMilliseconds(started,
+                                          std::chrono::steady_clock::now());
+        return success;
+    }
+
+    /* Release mappings only after the camera has stopped and allocator is alive. */
     void unmap()
     {
-        endCpuAccess();
-        unmapMappings();
+        endCpuRead(nullptr);
+        for (auto it = mappings_.rbegin(); it != mappings_.rend(); ++it) {
+            if (it->base && it->base != MAP_FAILED)
+                munmap(it->base, it->length);
+        }
+        mappings_.clear();
         syncFds_.clear();
+        syncedFds_.clear();
+        mappedBuffer_ = nullptr;
+        cpuReadActive_ = false;
     }
 
 private:
@@ -182,6 +373,7 @@ private:
         void *base;
         size_t length;
         const uint8_t *data;
+        size_t planeLength;
         size_t bytesUsed;
     };
 
@@ -189,35 +381,15 @@ private:
     {
         dma_buf_sync syncInfo = {};
         syncInfo.flags = flags;
-
         int ret;
         do {
             ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &syncInfo);
         } while (ret < 0 && errno == EINTR);
-
         return ret == 0;
     }
 
-    void endCpuAccess()
-    {
-        for (auto it = syncedFds_.rbegin(); it != syncedFds_.rend(); ++it) {
-            if (!syncDmaBuf(*it, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ)) {
-                std::cerr << "Mapper: DMA_BUF_SYNC_END failed: "
-                          << std::strerror(errno) << '\n';
-            }
-        }
-        syncedFds_.clear();
-    }
-
-    void unmapMappings()
-    {
-        for (auto it = mappings_.rbegin(); it != mappings_.rend(); ++it) {
-            if (it->base != MAP_FAILED)
-                munmap(it->base, it->length);
-        }
-        mappings_.clear();
-    }
-
+    FrameBuffer *mappedBuffer_ = nullptr;
+    bool cpuReadActive_ = false;
     std::vector<Mapping> mappings_;
     std::vector<int> syncFds_;
     std::vector<int> syncedFds_;
@@ -1814,6 +1986,14 @@ static bool savePng(const char *path,
     return ok;
 }
 
+struct RtspPushTimings {
+    bool active = false;
+    double lockWaitMs = 0.0;
+    double allocationMs = 0.0;
+    double copyMs = 0.0;
+    double pushMs = 0.0;
+};
+
 /*
  * MJPEG RTSP output. Each frame is copied into a GStreamer-owned buffer;
  * camera DMA-BUF memory is never retained by the streaming path.
@@ -1864,12 +2044,13 @@ public:
         const char *launch =
             "( appsrc name=source is-live=true format=time "
             "do-timestamp=true block=false "
-            "! queue max-size-buffers=2 leaky=downstream "
-            "! videoconvert "
+            "! queue name=isp_rtsp_queue max-size-buffers=2 leaky=downstream "
+            "! videoconvert name=isp_videoconvert "
             // GStreamer colorimetry tuple: full range, BT.601 matrix/transfer,
             // SMPTE 170M primaries (full-range JPEG-style YCbCr).
             "! video/x-raw,format=I420,colorimetry=1:4:16:4 "
-            "! jpegenc quality=85 ! rtpjpegpay name=pay0 pt=26 )";
+            "! jpegenc name=isp_jpeg_encoder quality=85 "
+            "! rtpjpegpay name=pay0 pt=26 )";
 
         gst_rtsp_media_factory_set_launch(factory, launch);
         gst_rtsp_media_factory_set_shared(factory, TRUE);
@@ -1891,31 +2072,88 @@ public:
         return true;
     }
 
-    void pushFrame(const uint8_t *rgb, size_t size)
+    void pushFrame(const uint8_t *rgb, size_t size,
+                   RtspPushTimings *timings = nullptr)
     {
+        if (timings)
+            *timings = {};
         if (!rgb || size == 0)
             return;
 
-        std::lock_guard<std::mutex> lock(sourceMutex_);
+        const auto lockStarted = std::chrono::steady_clock::now();
+        std::unique_lock<std::mutex> lock(sourceMutex_);
+        if (timings)
+            timings->lockWaitMs = elapsedMilliseconds(
+                lockStarted, std::chrono::steady_clock::now());
         if (!appsrc_)
             return;
+        if (timings)
+            timings->active = true;
 
+        const auto allocationStarted = std::chrono::steady_clock::now();
         GstBuffer *buffer = gst_buffer_new_allocate(nullptr, size, nullptr);
+        if (timings)
+            timings->allocationMs = elapsedMilliseconds(
+                allocationStarted, std::chrono::steady_clock::now());
         if (!buffer) {
             std::cerr << "RTSP: failed to allocate frame buffer\n";
-            return;
-        }
-        if (gst_buffer_fill(buffer, 0, rgb, size) != size) {
-            std::cerr << "RTSP: incomplete frame copy\n";
-            gst_buffer_unref(buffer);
+            ++allocationFailures_;
             return;
         }
 
+        const auto copyStarted = std::chrono::steady_clock::now();
+        const gsize copied = gst_buffer_fill(buffer, 0, rgb, size);
+        if (timings)
+            timings->copyMs = elapsedMilliseconds(
+                copyStarted, std::chrono::steady_clock::now());
+        if (copied != size) {
+            std::cerr << "RTSP: incomplete frame copy\n";
+            gst_buffer_unref(buffer);
+            ++copyFailures_;
+            return;
+        }
+
+        const auto pushStarted = std::chrono::steady_clock::now();
         const GstFlowReturn result = gst_app_src_push_buffer(appsrc_, buffer);
-        if (result != GST_FLOW_OK && result != GST_FLOW_FLUSHING &&
-            result != GST_FLOW_EOS) {
+        if (timings)
+            timings->pushMs = elapsedMilliseconds(
+                pushStarted, std::chrono::steady_clock::now());
+        if (result == GST_FLOW_OK) {
+            ++framesSubmitted_;
+        } else if (result != GST_FLOW_FLUSHING && result != GST_FLOW_EOS) {
+            ++pushFailures_;
             std::cerr << "RTSP: appsrc push failed: "
                       << gst_flow_get_name(result) << '\n';
+        }
+    }
+
+    void printStats(double elapsedSeconds) const
+    {
+        {
+            std::lock_guard<std::mutex> lock(sourceMutex_);
+            std::cout << "\nRTSP appsrc statistics\n"
+                      << "Frames accepted by appsrc: " << framesSubmitted_ << '\n'
+                      << "Allocation failures: " << allocationFailures_ << '\n'
+                      << "Copy failures: " << copyFailures_ << '\n'
+                      << "Push failures: " << pushFailures_ << '\n';
+            if (elapsedSeconds > 0.0)
+                std::cout << "Frames accepted by appsrc FPS: "
+                          << framesSubmitted_ / elapsedSeconds << '\n';
+        }
+        {
+            std::lock_guard<std::mutex> lock(pipelineStatsMutex_);
+            std::cout << "GStreamer queue buffers: in=" << queueBuffersIn_
+                      << ", out=" << queueBuffersOut_
+                      << " (difference includes queued/in-flight buffers and is not an exact drop count)\n";
+            if (elapsedSeconds > 0.0)
+                std::cout << "GStreamer queue output FPS: "
+                          << queueBuffersOut_ / elapsedSeconds << '\n';
+            videoConvertTime_.print("videoconvert sink-to-src latency");
+            jpegEncodeTime_.print("jpegenc sink-to-src latency");
+            std::cout << "videoconvert timing pairs pending: "
+                      << convertStartTimes_.size() << '\n'
+                      << "JPEG timing pairs still pending: "
+                      << jpegStartTimes_.size() << '\n';
         }
     }
 
@@ -1959,6 +2197,160 @@ private:
             gst_object_unref(self->appsrc_);
             self->appsrc_ = nullptr;
         }
+        {
+            std::lock_guard<std::mutex> statsLock(self->pipelineStatsMutex_);
+            self->probesInstalled_ = false;
+            self->convertStartTimes_.clear();
+            self->jpegStartTimes_.clear();
+        }
+    }
+
+    static GstPadProbeReturn onQueueSink(GstPad *, GstPadProbeInfo *,
+                                         gpointer userData)
+    {
+        auto *self = static_cast<RtspStreamer *>(userData);
+        std::lock_guard<std::mutex> lock(self->pipelineStatsMutex_);
+        ++self->queueBuffersIn_;
+        return GST_PAD_PROBE_OK;
+    }
+
+    static GstPadProbeReturn onQueueSource(GstPad *, GstPadProbeInfo *,
+                                           gpointer userData)
+    {
+        auto *self = static_cast<RtspStreamer *>(userData);
+        std::lock_guard<std::mutex> lock(self->pipelineStatsMutex_);
+        ++self->queueBuffersOut_;
+        return GST_PAD_PROBE_OK;
+    }
+
+    static GstPadProbeReturn onConvertSink(GstPad *, GstPadProbeInfo *info,
+                                           gpointer userData)
+    {
+        auto *self = static_cast<RtspStreamer *>(userData);
+        GstBuffer *buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+        if (!buffer)
+            return GST_PAD_PROBE_OK;
+        const GstClockTime pts = GST_BUFFER_PTS(buffer);
+        if (!GST_CLOCK_TIME_IS_VALID(pts))
+            return GST_PAD_PROBE_OK;
+
+        std::lock_guard<std::mutex> lock(self->pipelineStatsMutex_);
+        if (self->convertStartTimes_.size() >= 256)
+            self->convertStartTimes_.erase(self->convertStartTimes_.begin());
+        self->convertStartTimes_[pts] = std::chrono::steady_clock::now();
+        return GST_PAD_PROBE_OK;
+    }
+
+    static GstPadProbeReturn onConvertSource(GstPad *, GstPadProbeInfo *info,
+                                             gpointer userData)
+    {
+        auto *self = static_cast<RtspStreamer *>(userData);
+        GstBuffer *buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+        if (!buffer)
+            return GST_PAD_PROBE_OK;
+        const GstClockTime pts = GST_BUFFER_PTS(buffer);
+        if (!GST_CLOCK_TIME_IS_VALID(pts))
+            return GST_PAD_PROBE_OK;
+
+        const auto completedAt = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(self->pipelineStatsMutex_);
+        const auto it = self->convertStartTimes_.find(pts);
+        if (it != self->convertStartTimes_.end()) {
+            self->videoConvertTime_.add(elapsedMilliseconds(it->second,
+                                                            completedAt));
+            self->convertStartTimes_.erase(it);
+        }
+        return GST_PAD_PROBE_OK;
+    }
+
+    static GstPadProbeReturn onJpegSink(GstPad *, GstPadProbeInfo *info,
+                                        gpointer userData)
+    {
+        auto *self = static_cast<RtspStreamer *>(userData);
+        GstBuffer *buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+        if (!buffer)
+            return GST_PAD_PROBE_OK;
+        const GstClockTime pts = GST_BUFFER_PTS(buffer);
+        if (!GST_CLOCK_TIME_IS_VALID(pts))
+            return GST_PAD_PROBE_OK;
+
+        std::lock_guard<std::mutex> lock(self->pipelineStatsMutex_);
+        if (self->jpegStartTimes_.size() >= 256)
+            self->jpegStartTimes_.erase(self->jpegStartTimes_.begin());
+        self->jpegStartTimes_[pts] = std::chrono::steady_clock::now();
+        return GST_PAD_PROBE_OK;
+    }
+
+    static GstPadProbeReturn onJpegSource(GstPad *, GstPadProbeInfo *info,
+                                          gpointer userData)
+    {
+        auto *self = static_cast<RtspStreamer *>(userData);
+        GstBuffer *buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+        if (!buffer)
+            return GST_PAD_PROBE_OK;
+        const GstClockTime pts = GST_BUFFER_PTS(buffer);
+        if (!GST_CLOCK_TIME_IS_VALID(pts))
+            return GST_PAD_PROBE_OK;
+
+        const auto completedAt = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(self->pipelineStatsMutex_);
+        const auto it = self->jpegStartTimes_.find(pts);
+        if (it != self->jpegStartTimes_.end()) {
+            self->jpegEncodeTime_.add(elapsedMilliseconds(it->second,
+                                                          completedAt));
+            self->jpegStartTimes_.erase(it);
+        }
+        return GST_PAD_PROBE_OK;
+    }
+
+    void installPipelineProbes(GstElement *pipeline)
+    {
+        {
+            std::lock_guard<std::mutex> lock(pipelineStatsMutex_);
+            if (probesInstalled_)
+                return;
+            probesInstalled_ = true;
+        }
+
+        auto addProbe = [](GstElement *element, const char *padName,
+                           GstPadProbeCallback callback, gpointer userData) {
+            if (!element)
+                return false;
+            GstPad *pad = gst_element_get_static_pad(element, padName);
+            if (!pad)
+                return false;
+            const gulong id = gst_pad_add_probe(
+                pad, GST_PAD_PROBE_TYPE_BUFFER, callback, userData, nullptr);
+            gst_object_unref(pad);
+            return id != 0;
+        };
+
+        GstElement *queue = gst_bin_get_by_name_recurse_up(
+            GST_BIN(pipeline), "isp_rtsp_queue");
+        GstElement *convert = gst_bin_get_by_name_recurse_up(
+            GST_BIN(pipeline), "isp_videoconvert");
+        GstElement *jpeg = gst_bin_get_by_name_recurse_up(
+            GST_BIN(pipeline), "isp_jpeg_encoder");
+
+        const bool queueSinkOk = addProbe(queue, "sink", onQueueSink, this);
+        const bool queueSrcOk = addProbe(queue, "src", onQueueSource, this);
+        const bool convertSinkOk = addProbe(convert, "sink", onConvertSink, this);
+        const bool convertSrcOk = addProbe(convert, "src", onConvertSource, this);
+        const bool jpegSinkOk = addProbe(jpeg, "sink", onJpegSink, this);
+        const bool jpegSrcOk = addProbe(jpeg, "src", onJpegSource, this);
+
+        if (queue)
+            gst_object_unref(queue);
+        if (convert)
+            gst_object_unref(convert);
+        if (jpeg)
+            gst_object_unref(jpeg);
+
+        if (!queueSinkOk || !queueSrcOk || !convertSinkOk || !convertSrcOk ||
+            !jpegSinkOk || !jpegSrcOk) {
+            std::cerr << "RTSP: warning: one or more GStreamer timing probes "
+                         "could not be installed\n";
+        }
     }
 
     static void onMediaConfigure(GstRTSPMediaFactory *,
@@ -1977,6 +2369,8 @@ private:
             gst_object_unref(pipeline);
             return;
         }
+
+        self->installPipelineProbes(pipeline);
 
         GstCaps *caps = gst_caps_new_simple(
             "video/x-raw",
@@ -2011,8 +2405,22 @@ private:
     GstRTSPServer *server_ = nullptr;
     guint attachId_ = 0;
     std::thread loopThread_;
-    std::mutex sourceMutex_;
+    mutable std::mutex sourceMutex_;
     GstAppSrc *appsrc_ = nullptr;
+    uint64_t framesSubmitted_ = 0;
+    uint64_t allocationFailures_ = 0;
+    uint64_t copyFailures_ = 0;
+    uint64_t pushFailures_ = 0;
+    mutable std::mutex pipelineStatsMutex_;
+    bool probesInstalled_ = false;
+    uint64_t queueBuffersIn_ = 0;
+    uint64_t queueBuffersOut_ = 0;
+    std::unordered_map<GstClockTime,
+        std::chrono::steady_clock::time_point> convertStartTimes_;
+    std::unordered_map<GstClockTime,
+        std::chrono::steady_clock::time_point> jpegStartTimes_;
+    DurationStats videoConvertTime_;
+    DurationStats jpegEncodeTime_;
     bool running_ = false;
 };
 
@@ -2086,6 +2494,11 @@ static double elapsedMilliseconds(
 
 class Capture
 {
+    struct CompletedRequestEvent {
+        Request *request = nullptr;
+        std::chrono::steady_clock::time_point completedAt;
+    };
+
 public:
     int run(unsigned int durationSeconds = 0, bool continuousMode = false)
     {
@@ -2222,11 +2635,34 @@ private:
             return -1;
         }
 
+        const size_t allocatedBufferCount = buffers.size();
+        std::unordered_map<FrameBuffer *, std::unique_ptr<FrameBufferMapper>>
+            bufferMappers;
+        DurationStats persistentMapSetupStats;
+        bufferMappers.reserve(buffers.size());
+        std::cout << "Allocated FrameBuffers: " << buffers.size() << '\n';
+
+        for (const auto &buffer : buffers) {
+            auto mapper = std::make_unique<FrameBufferMapper>();
+            double mappingMs = 0.0;
+            if (!mapper->mapOnce(buffer.get(), &mappingMs)) {
+                std::cerr << "Failed to persistently map FrameBuffer\n";
+                bufferMappers.clear();
+                allocator.free(stream);
+                return -1;
+            }
+            persistentMapSetupStats.add(mappingMs);
+            bufferMappers.emplace(buffer.get(), std::move(mapper));
+        }
+        persistentMapSetupStats.print(
+            "One-time DMA-BUF mapping setup per FrameBuffer");
+
         for (const auto &buffer : buffers) {
             std::unique_ptr<Request> request = camera_->createRequest();
             if (!request || request->addBuffer(stream, buffer.get())) {
                 std::cerr << "Failed to create request\n";
                 requests_.clear();
+                bufferMappers.clear();
                 allocator.free(stream);
                 return -1;
             }
@@ -2241,6 +2677,7 @@ private:
             std::cerr << "Camera control configuration failed\n";
             camera_->requestCompleted.disconnect(this);
             requests_.clear();
+            bufferMappers.clear();
             allocator.free(stream);
             return -1;
         }
@@ -2249,6 +2686,7 @@ private:
             std::cerr << "Camera start failed\n";
             camera_->requestCompleted.disconnect(this);
             requests_.clear();
+            bufferMappers.clear();
             allocator.free(stream);
             return -1;
         }
@@ -2259,10 +2697,17 @@ private:
                 camera_->stop();
                 camera_->requestCompleted.disconnect(this);
                 requests_.clear();
+                bufferMappers.clear();
                 allocator.free(stream);
                 return -1;
             }
         }
+
+        const size_t initiallyQueuedRequests = requests_.size();
+        uint64_t successfullyRequeuedRequests = 0;
+        uint64_t processedSequenceGaps = 0;
+        uint32_t previousSequence = 0;
+        bool havePreviousSequence = false;
 
         if (continuousMode)
             std::cout << "Capturing continuously; send SIGINT or SIGTERM to stop...\n";
@@ -2284,6 +2729,7 @@ private:
         std::vector<uint8_t> blcDiagnosticBuffer;
         std::vector<uint8_t> ccmDiagnosticBuffer;
         TimingAccumulator timingStats;
+        RuntimeTimingAccumulator runtimeTimingStats;
         std::cout << "ISP worker pool: " << ispWorkers.workerCount()
                   << " persistent workers (parallel AWB, demosaic and CCM)\n";
 
@@ -2303,7 +2749,7 @@ private:
         };
 
         while (shouldContinueCapture()) {
-            Request *request = nullptr;
+            CompletedRequestEvent completedEvent;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 const bool ready = condition_.wait_for(
@@ -2321,8 +2767,19 @@ private:
                 if (completed_.empty() && shutdownRequested)
                     break;
 
-                request = completed_.front();
+                completedEvent = completed_.front();
                 completed_.pop();
+            }
+
+            const auto frameDequeuedAt = std::chrono::steady_clock::now();
+            RuntimeFrameTimings runtimeTimings;
+            runtimeTimings.completionQueueWaitMs = elapsedMilliseconds(
+                completedEvent.completedAt, frameDequeuedAt);
+            Request *request = completedEvent.request;
+            if (!request) {
+                std::cerr << "Completion queue contained a null Request\n";
+                captureError = true;
+                break;
             }
 
             if (request->status() == Request::RequestCancelled) {
@@ -2334,9 +2791,23 @@ private:
             ++frameCount;
             FrameProcessingTimings frameTimings;
             FrameBuffer *buffer = request->buffers().begin()->second;
+            const uint32_t sequence = buffer->metadata().sequence;
+            if (havePreviousSequence) {
+                const uint32_t delta = sequence - previousSequence;
+                if (delta > 1U && delta < 0x80000000U)
+                    processedSequenceGaps += static_cast<uint64_t>(delta - 1U);
+            }
+            previousSequence = sequence;
+            havePreviousSequence = true;
 
-            FrameBufferMapper mapper;
-            if (!mapper.mapForRead(buffer)) {
+            const auto mapperIt = bufferMappers.find(buffer);
+            if (mapperIt == bufferMappers.end() || !mapperIt->second) {
+                std::cerr << "No persistent mapper found for completed FrameBuffer\n";
+                captureError = true;
+                break;
+            }
+            FrameBufferMapper &mapper = *mapperIt->second;
+            if (!mapper.beginCpuRead(buffer, &runtimeTimings.dmaBufSyncStartMs)) {
                 captureError = true;
                 break;
             }
@@ -2345,14 +2816,17 @@ private:
             const uint8_t *uv = mapper.planeData(1);
             const size_t yBytes = mapper.planeBytesUsed(0);
             const size_t uvBytes = mapper.planeBytesUsed(1);
-
             if (!y || !uv || yBytes == 0 || uvBytes == 0) {
                 std::cerr << "Frame " << frameCount
                           << ": empty NV12 plane data\n";
-                mapper.unmap();
+                mapper.endCpuRead(&runtimeTimings.dmaBufSyncEndMs);
                 captureError = true;
                 break;
             }
+            // Preserve diagnostic samples before ending CPU access to DMA-BUF.
+            const uint8_t ySample0 = y[0];
+            const uint8_t uSample0 = uv[0];
+            const uint8_t vSample0 = uv[1];
 
             const size_t requiredYBytes =
                 static_cast<size_t>(yStride) * height;
@@ -2365,7 +2839,7 @@ private:
                           << "(Y=" << yBytes << "/" << requiredYBytes
                           << ", UV=" << uvBytes << "/" << requiredUVBytes
                           << ")\n";
-                mapper.unmap();
+                mapper.endCpuRead();
                 captureError = true;
                 break;
             }
@@ -2389,7 +2863,16 @@ private:
                 std::cerr << "Frame " << frameCount
                           << ": libyuv NV12ToRGB24 failed with code "
                           << conversionResult << '\n';
-                mapper.unmap();
+                mapper.endCpuRead(&runtimeTimings.dmaBufSyncEndMs);
+                captureError = true;
+                break;
+            }
+
+            // The NV12 source is no longer needed after conversion to rgbBuffer.
+            // End CPU access now; keep only the persistent virtual mappings.
+            if (!mapper.endCpuRead(&runtimeTimings.dmaBufSyncEndMs)) {
+                std::cerr << "Frame " << frameCount
+                          << ": DMA-BUF CPU sync END failed\n";
                 captureError = true;
                 break;
             }
@@ -2405,7 +2888,7 @@ private:
                 bayerBuffer.size() != bayerSize) {
                 std::cerr << "Frame " << frameCount
                           << ": RGB24 to RGGB Bayer conversion failed\n";
-                mapper.unmap();
+                mapper.endCpuRead();
                 captureError = true;
                 break;
             }
@@ -2417,7 +2900,7 @@ private:
                 if (!bayerFile) {
                     std::cerr << "Unable to open Bayer dump: "
                               << bayerPath << '\n';
-                    mapper.unmap();
+                    mapper.endCpuRead();
                     captureError = true;
                     break;
                 }
@@ -2431,7 +2914,7 @@ private:
                 if (!bayerFile) {
                     std::cerr << "Failed writing Bayer dump: "
                               << bayerPath << '\n';
-                    mapper.unmap();
+                    mapper.endCpuRead();
                     captureError = true;
                     break;
                 }
@@ -2456,7 +2939,7 @@ private:
                 std::cerr << "Frame " << frameCount
                           << ": fused BLC/gray-world AWB failed "
                           << "(invalid/zero channel mean)\n";
-                mapper.unmap();
+                mapper.endCpuRead();
                 captureError = true;
                 break;
             }
@@ -2467,7 +2950,7 @@ private:
                 if (!correctedFile) {
                     std::cerr << "Unable to open corrected Bayer dump: "
                               << correctedPath << '\n';
-                    mapper.unmap();
+                    mapper.endCpuRead();
                     captureError = true;
                     break;
                 }
@@ -2479,7 +2962,7 @@ private:
                 if (!correctedFile) {
                     std::cerr << "Failed writing corrected Bayer dump: "
                               << correctedPath << '\n';
-                    mapper.unmap();
+                    mapper.endCpuRead();
                     captureError = true;
                     break;
                 }
@@ -2493,7 +2976,7 @@ private:
                 if (!awbFile) {
                     std::cerr << "Unable to open AWB Bayer dump: "
                               << awbPath << '\n';
-                    mapper.unmap();
+                    mapper.endCpuRead();
                     captureError = true;
                     break;
                 }
@@ -2504,7 +2987,7 @@ private:
                 if (!awbFile) {
                     std::cerr << "Failed writing AWB Bayer dump: "
                               << awbPath << '\n';
-                    mapper.unmap();
+                    mapper.endCpuRead();
                     captureError = true;
                     break;
                 }
@@ -2522,7 +3005,7 @@ private:
             if (!demosaicOk) {
                 std::cerr << "Frame " << frameCount
                           << ": bilinear demosaicing failed\n";
-                mapper.unmap();
+                mapper.endCpuRead();
                 captureError = true;
                 break;
             }
@@ -2534,7 +3017,7 @@ private:
                 if (!demosaicFile) {
                     std::cerr << "Unable to open demosaiced RGB image: "
                               << demosaicPath << '\n';
-                    mapper.unmap();
+                    mapper.endCpuRead();
                     captureError = true;
                     break;
                 }
@@ -2549,7 +3032,7 @@ private:
                 if (!demosaicFile) {
                     std::cerr << "Failed writing demosaiced RGB image: "
                               << demosaicPath << '\n';
-                    mapper.unmap();
+                    mapper.endCpuRead();
                     captureError = true;
                     break;
                 }
@@ -2573,7 +3056,7 @@ private:
             if (!ccmGammaOk) {
                 std::cerr << "Frame " << frameCount
                           << ": fused CCM/gamma processing failed\n";
-                mapper.unmap();
+                mapper.endCpuRead();
                 captureError = true;
                 break;
             }
@@ -2584,7 +3067,7 @@ private:
                 if (!ccmFile) {
                     std::cerr << "Unable to open CCM RGB image: "
                               << ccmPath << '\n';
-                    mapper.unmap();
+                    mapper.endCpuRead();
                     captureError = true;
                     break;
                 }
@@ -2596,7 +3079,7 @@ private:
                 if (!ccmFile) {
                     std::cerr << "Failed writing CCM RGB image: "
                               << ccmPath << '\n';
-                    mapper.unmap();
+                    mapper.endCpuRead();
                     captureError = true;
                     break;
                 }
@@ -2608,7 +3091,7 @@ private:
                 if (!gammaFile) {
                     std::cerr << "Unable to open gamma RGB image: "
                               << gammaPath << '\n';
-                    mapper.unmap();
+                    mapper.endCpuRead();
                     captureError = true;
                     break;
                 }
@@ -2620,7 +3103,7 @@ private:
                 if (!gammaFile) {
                     std::cerr << "Failed writing gamma RGB image: "
                               << gammaPath << '\n';
-                    mapper.unmap();
+                    mapper.endCpuRead();
                     captureError = true;
                     break;
                 }
@@ -2676,7 +3159,7 @@ private:
                 if (!snapshot) {
                     std::cerr << "Unable to open snapshot file: "
                               << snapshotPath << '\n';
-                    mapper.unmap();
+                    mapper.endCpuRead();
                     captureError = true;
                     break;
                 }
@@ -2690,7 +3173,7 @@ private:
                 if (!snapshot) {
                     std::cerr << "Failed writing RGB snapshot: "
                               << snapshotPath << '\n';
-                    mapper.unmap();
+                    mapper.endCpuRead();
                     captureError = true;
                     break;
                 }
@@ -2701,12 +3184,12 @@ private:
 
             if (frameCount == 1 || frameCount % 25 == 0) {
                 std::cout << "Frame: " << frameCount
-                          << " Sequence: " << buffer->metadata().sequence
+                          << " Sequence: " << sequence
                           << " Y-bytesused: " << yBytes
                           << " UV-bytesused: " << uvBytes
-                          << " Y[0]: " << static_cast<unsigned int>(y[0])
-                          << " U[0]: " << static_cast<unsigned int>(uv[0])
-                          << " V[0]: " << static_cast<unsigned int>(uv[1])
+                          << " Y[0]: " << static_cast<unsigned int>(ySample0)
+                          << " U[0]: " << static_cast<unsigned int>(uSample0)
+                          << " V[0]: " << static_cast<unsigned int>(vSample0)
                           << " RGB[0]: ("
                           << static_cast<unsigned int>(rgbBuffer[0]) << ", "
                           << static_cast<unsigned int>(rgbBuffer[1]) << ", "
@@ -2723,22 +3206,40 @@ private:
                           << static_cast<unsigned int>(demosaicedRgbBuffer[0]) << ", "
                           << static_cast<unsigned int>(demosaicedRgbBuffer[1]) << ", "
                           << static_cast<unsigned int>(demosaicedRgbBuffer[2]) << ")\n";
-            }            // Copy final gamma-corrected RGB into GStreamer-owned memory.
-            rtsp.pushFrame(demosaicedRgbBuffer.data(), rgbSize);
+            }
 
+            // Copy final gamma-corrected RGB into GStreamer-owned memory.
+            RtspPushTimings rtspTimings;
+            rtsp.pushFrame(demosaicedRgbBuffer.data(), rgbSize, &rtspTimings);
+            runtimeTimings.rtspActive = rtspTimings.active;
+            runtimeTimings.rtspLockWaitMs = rtspTimings.lockWaitMs;
+            runtimeTimings.rtspAllocateMs = rtspTimings.allocationMs;
+            runtimeTimings.rtspCopyMs = rtspTimings.copyMs;
+            runtimeTimings.rtspPushMs = rtspTimings.pushMs;
 
-
-            // End CPU access and unmap before reusing the request.
-            mapper.unmap();
-
+            // DMA-BUF CPU access already ended immediately after NV12->RGB.
+            // The persistent mapping remains valid until shutdown.
             if (shouldContinueCapture()) {
+                const auto requeueStarted = std::chrono::steady_clock::now();
+                runtimeTimings.requeueAttempted = true;
                 request->reuse(Request::ReuseBuffers);
                 if (camera_->queueRequest(request)) {
+                    runtimeTimings.requestRequeueMs = elapsedMilliseconds(
+                        requeueStarted, std::chrono::steady_clock::now());
+                    runtimeTimings.frameServiceMs = elapsedMilliseconds(
+                        frameDequeuedAt, std::chrono::steady_clock::now());
+                    runtimeTimingStats.add(runtimeTimings);
                     std::cerr << "Failed to requeue request\n";
                     captureError = true;
                     break;
                 }
+                runtimeTimings.requestRequeueMs = elapsedMilliseconds(
+                    requeueStarted, std::chrono::steady_clock::now());
+                ++successfullyRequeuedRequests;
             }
+            runtimeTimings.frameServiceMs = elapsedMilliseconds(
+                frameDequeuedAt, std::chrono::steady_clock::now());
+            runtimeTimingStats.add(runtimeTimings);
         }
 
         std::cerr << "Shutdown: stopping camera\n";
@@ -2755,9 +3256,12 @@ private:
 
         std::cerr << "Shutdown: clearing requests\n";
         requests_.clear();
+        std::cerr << "Shutdown: unmapping persistent DMA-BUF planes\n";
+        bufferMappers.clear();
         std::cerr << "Shutdown: freeing allocator\n";
         allocator.free(stream);
         std::cerr << "Shutdown: cleanup complete\n";
+        rtsp.stop();
 
         const auto endTime = std::chrono::steady_clock::now();
         const double elapsed =
@@ -2771,6 +3275,18 @@ private:
             std::cout << "Average FPS: " << frameCount / elapsed << '\n';
 
         timingStats.printSummary(elapsed, frameCount);
+        runtimeTimingStats.print();
+        completionIntervalStats_.print("Request-completion interval");
+        std::cout << "\nCapture queue / Request diagnostics\n"
+                  << "-------------------------------------\n"
+                  << "Allocated FrameBuffers: " << allocatedBufferCount << '\n'
+                  << "Initially queued Requests: " << initiallyQueuedRequests << '\n'
+                  << "Successfully requeued Requests: "
+                  << successfullyRequeuedRequests << '\n'
+                  << "Request-completed callbacks: " << requestCompletionCount_ << '\n'
+                  << "Maximum completed-queue depth: " << maxCompletedQueueDepth_ << '\n'
+                  << "Observed frame-sequence gaps: " << processedSequenceGaps << '\n';
+        rtsp.printStats(elapsed);
 
         const bool completed = shutdownRequested ||
             (continuousMode ? false
@@ -2782,9 +3298,20 @@ private:
 
     void requestComplete(Request *request)
     {
+        const auto completedAt = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            completed_.push(request);
+            if (haveLastCompletionTime_) {
+                completionIntervalStats_.add(elapsedMilliseconds(
+                    lastCompletionTime_, completedAt));
+            }
+            lastCompletionTime_ = completedAt;
+            haveLastCompletionTime_ = true;
+            completed_.push({ request, completedAt });
+            ++requestCompletionCount_;
+            maxCompletedQueueDepth_ = std::max<uint64_t>(
+                maxCompletedQueueDepth_,
+                static_cast<uint64_t>(completed_.size()));
         }
         condition_.notify_one();
     }
@@ -2795,7 +3322,12 @@ private:
     std::vector<std::unique_ptr<Request>> requests_;
     std::mutex mutex_;
     std::condition_variable condition_;
-    std::queue<Request *> completed_;
+    std::queue<CompletedRequestEvent> completed_;
+    DurationStats completionIntervalStats_;
+    std::chrono::steady_clock::time_point lastCompletionTime_{};
+    bool haveLastCompletionTime_ = false;
+    uint64_t requestCompletionCount_ = 0;
+    uint64_t maxCompletedQueueDepth_ = 0;
 };
 
 int main(int argc, char *argv[])
