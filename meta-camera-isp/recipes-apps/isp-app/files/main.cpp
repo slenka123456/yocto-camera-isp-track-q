@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -262,6 +263,20 @@ public:
         unsigned int rowCount,
         const std::function<void(unsigned int, unsigned int)> &function)
     {
+        parallelForRowsIndexed(
+            rowCount,
+            [&function](unsigned int, unsigned int firstRow,
+                        unsigned int endRow) {
+                function(firstRow, endRow);
+            });
+    }
+
+    // Indexed variant lets each worker write to a private scratch slot without
+    // deriving an index from its row range or using atomics.
+    void parallelForRowsIndexed(
+        unsigned int rowCount,
+        const std::function<void(unsigned int, unsigned int, unsigned int)> &function)
+    {
         if (rowCount == 0)
             return;
 
@@ -275,7 +290,7 @@ public:
         workCompleted_.wait(lock, [this]() {
             return completedWorkers_ == workerCount_;
         });
-        job_ = std::function<void(unsigned int, unsigned int)>();
+        job_ = std::function<void(unsigned int, unsigned int, unsigned int)>();
     }
 
     unsigned int workerCount() const { return workerCount_; }
@@ -286,7 +301,7 @@ private:
         unsigned int observedGeneration = 0;
 
         for (;;) {
-            std::function<void(unsigned int, unsigned int)> job;
+            std::function<void(unsigned int, unsigned int, unsigned int)> job;
             unsigned int rowCount = 0;
 
             {
@@ -313,7 +328,7 @@ private:
                     workerCount_);
 
             if (firstRow < endRow && job)
-                job(firstRow, endRow);
+                job(workerIndex, firstRow, endRow);
 
             {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -329,7 +344,7 @@ private:
     std::mutex mutex_;
     std::condition_variable workAvailable_;
     std::condition_variable workCompleted_;
-    std::function<void(unsigned int, unsigned int)> job_;
+    std::function<void(unsigned int, unsigned int, unsigned int)> job_;
     unsigned int rowCount_ = 0;
     unsigned int completedWorkers_ = 0;
     unsigned int generation_ = 0;
@@ -342,6 +357,36 @@ private:
  * This is synthetic Bayer data: it samples the corresponding RGB channel
  * at each pixel location. It is not raw sensor data.
  */
+static bool rgb24ToRggb8Rows(const uint8_t *rgb,
+                              unsigned int width,
+                              size_t rgbStride,
+                              std::vector<uint8_t> &bayer,
+                              unsigned int firstRow,
+                              unsigned int endRow)
+{
+    for (unsigned int row = firstRow; row < endRow; ++row) {
+        const uint8_t *rgbRow = rgb + static_cast<size_t>(row) * rgbStride;
+        uint8_t *bayerRow = bayer.data() + static_cast<size_t>(row) * width;
+
+        // RGGB is periodic over two columns. Determine row parity once and
+        // process two RGB pixels per iteration, avoiding per-pixel branches.
+        if ((row & 1U) == 0) {
+            for (unsigned int col = 0; col < width; col += 2) {
+                const uint8_t *p = rgbRow + static_cast<size_t>(col) * 3;
+                bayerRow[col] = p[0];       // R at (even row, even col)
+                bayerRow[col + 1] = p[4];   // G at (even row, odd col)
+            }
+        } else {
+            for (unsigned int col = 0; col < width; col += 2) {
+                const uint8_t *p = rgbRow + static_cast<size_t>(col) * 3;
+                bayerRow[col] = p[1];       // G at (odd row, even col)
+                bayerRow[col + 1] = p[5];   // B at (odd row, odd col)
+            }
+        }
+    }
+    return true;
+}
+
 static bool rgb24ToRggb8(const uint8_t *rgb,
                          unsigned int width,
                          unsigned int height,
@@ -358,28 +403,79 @@ static bool rgb24ToRggb8(const uint8_t *rgb,
         return false;
 
     bayer.resize(bayerSize);
+    return rgb24ToRggb8Rows(rgb, width, rgbStride, bayer, 0, height);
+}
 
-    for (unsigned int row = 0; row < height; ++row) {
-        const uint8_t *rgbRow = rgb + static_cast<size_t>(row) * rgbStride;
-        uint8_t *bayerRow = bayer.data() + static_cast<size_t>(row) * width;
+static bool rgb24ToRggb8Parallel(const uint8_t *rgb,
+                                 unsigned int width,
+                                 unsigned int height,
+                                 size_t rgbStride,
+                                 std::vector<uint8_t> &bayer,
+                                 ISPWorkerPool &workers)
+{
+    if (!rgb || width == 0 || height == 0 ||
+        (width & 1U) || (height & 1U) ||
+        rgbStride < static_cast<size_t>(width) * 3)
+        return false;
 
-        for (unsigned int col = 0; col < width; ++col) {
-            const uint8_t *pixel = rgbRow + static_cast<size_t>(col) * 3;
-            const bool evenRow = (row & 1U) == 0;
-            const bool evenCol = (col & 1U) == 0;
+    const size_t bayerSize = static_cast<size_t>(width) * height;
+    if (bayerSize / height != width)
+        return false;
 
-            if (evenRow && evenCol) {
-                bayerRow[col] = pixel[0]; // R
-            } else if (evenRow && !evenCol) {
-                bayerRow[col] = pixel[1]; // G on R row
-            } else if (!evenRow && evenCol) {
-                bayerRow[col] = pixel[1]; // G on B row
-            } else {
-                bayerRow[col] = pixel[2]; // B
-            }
+    bayer.resize(bayerSize);
+    workers.parallelForRows(
+        height,
+        [&rgb, width, rgbStride, &bayer](unsigned int firstRow,
+                                         unsigned int endRow) {
+            rgb24ToRggb8Rows(rgb, width, rgbStride, bayer,
+                             firstRow, endRow);
+        });
+    return true;
+}
+
+static bool runBayerMosaicSelfTest()
+{
+    constexpr unsigned int width = 18;
+    constexpr unsigned int height = 10;
+    constexpr size_t stride = width * 3 + 5;
+    std::vector<uint8_t> rgb(stride * height, 0xEE);
+    for (unsigned int y = 0; y < height; ++y) {
+        for (unsigned int x = 0; x < width; ++x) {
+            const size_t p = static_cast<size_t>(y) * stride + x * 3;
+            rgb[p] = static_cast<uint8_t>((x * 17U + y * 3U) & 0xffU);
+            rgb[p + 1] = static_cast<uint8_t>((x * 5U + y * 19U) & 0xffU);
+            rgb[p + 2] = static_cast<uint8_t>((x * 11U + y * 7U) & 0xffU);
         }
     }
 
+    std::vector<uint8_t> serialBayer;
+    std::vector<uint8_t> parallelBayer;
+    ISPWorkerPool workers(4);
+    if (!rgb24ToRggb8(rgb.data(), width, height, stride, serialBayer) ||
+        !rgb24ToRggb8Parallel(rgb.data(), width, height, stride,
+                             parallelBayer, workers) ||
+        serialBayer != parallelBayer) {
+        std::cerr << "RGB-to-Bayer self-test: parallel output differs from serial\n";
+        return false;
+    }
+
+    // Explicitly verify R,G / G,B sampling in the first 2x2 CFA block.
+    const uint8_t expected[4] = {
+        rgb[0], rgb[4],
+        rgb[stride + 1], rgb[stride + 3 + 2]
+    };
+    const uint8_t actual[4] = {
+        parallelBayer[0], parallelBayer[1],
+        parallelBayer[width], parallelBayer[width + 1]
+    };
+    for (unsigned int i = 0; i < 4; ++i) {
+        if (actual[i] != expected[i]) {
+            std::cerr << "RGB-to-Bayer self-test: RGGB sample mismatch at "
+                      << i << '\n';
+            return false;
+        }
+    }
+    std::cout << "RGB-to-Bayer self-test: PASS (serial and 4-worker outputs match)\n";
     return true;
 }
 
@@ -484,11 +580,7 @@ static bool applyGrayWorldAwb(std::vector<uint8_t> &bayer,
 }
 
 /*
- * Parallel gray-world AWB. The statistics pass computes independent partial
- * sums/counts for disjoint row ranges, then the caller combines those integer
- * reductions and derives exactly one set of global gains. A second parallel
- * pass applies those gains to disjoint rows. Integer accumulation preserves
- * the same exact channel sums as the serial implementation.
+ * Worker-local AWB reductions. One entry is written by each worker.
  */
 struct AwbPartialStatistics {
     uint64_t redSum = 0;
@@ -497,57 +589,81 @@ struct AwbPartialStatistics {
     uint64_t redCount = 0;
     uint64_t greenCount = 0;
     uint64_t blueCount = 0;
-    bool valid = false;
 };
 
-static bool applyGrayWorldAwbParallel(std::vector<uint8_t> &bayer,
-                                      unsigned int width,
-                                      unsigned int height,
-                                      AwbGains &gains,
-                                      ISPWorkerPool &workers)
+/*
+ * Fused BLC + gray-world AWB:
+ *  1. First pass computes AWB statistics from black-level-corrected samples
+ *     without first writing a separate BLC image.
+ *  2. Second pass applies BLC and the derived AWB gain in-place.
+ *
+ * This is mathematically equivalent to the previous BLC pass followed by
+ * AWB statistics and AWB application. blcSnapshot is optional and is only
+ * used for the first-frame diagnostic dump; it receives BLC-only samples.
+ */
+static bool applyBlackLevelAndGrayWorldAwbParallel(
+    std::vector<uint8_t> &bayer,
+    unsigned int width,
+    unsigned int height,
+    uint8_t blackLevel,
+    AwbGains &gains,
+    ISPWorkerPool &workers,
+    std::vector<AwbPartialStatistics> &partials,
+    std::vector<uint8_t> *blcSnapshot = nullptr)
 {
     if (width < 2 || height < 2 || (width & 1U) || (height & 1U) ||
         bayer.size() != static_cast<size_t>(width) * height)
         return false;
 
-    // Each worker writes one unique slot indexed by its first row. This avoids
-    // locks/atomics in the hot statistics loop; the main thread reduces slots.
-    std::vector<AwbPartialStatistics> partials(height);
-    workers.parallelForRows(height,
-        [&bayer, width, &partials](unsigned int firstRow,
-                                  unsigned int endRow) {
-            AwbPartialStatistics local;
+    if (partials.size() != workers.workerCount())
+        partials.resize(workers.workerCount());
+    if (blcSnapshot)
+        blcSnapshot->resize(bayer.size());
+
+    workers.parallelForRowsIndexed(
+        height,
+        [&bayer, width, blackLevel, &partials, blcSnapshot](
+            unsigned int workerIndex, unsigned int firstRow,
+            unsigned int endRow) {
+            AwbPartialStatistics local{};
             for (unsigned int y = firstRow; y < endRow; ++y) {
                 const size_t rowOffset = static_cast<size_t>(y) * width;
                 const bool evenRow = (y & 1U) == 0;
-                for (unsigned int x = 0; x < width; ++x) {
-                    const uint8_t value = bayer[rowOffset + x];
-                    const bool evenCol = (x & 1U) == 0;
-                    if (evenRow && evenCol) {
-                        local.redSum += value;
+                const uint8_t *src = bayer.data() + rowOffset;
+                if (blcSnapshot) {
+                    uint8_t *snapshot = blcSnapshot->data() + rowOffset;
+                    for (unsigned int x = 0; x < width; ++x) {
+                        const uint8_t value = src[x] > blackLevel
+                            ? static_cast<uint8_t>(src[x] - blackLevel) : 0;
+                        snapshot[x] = value;
+                    }
+                }
+
+                // Process RGGB samples in pairs: even rows are R,G; odd rows G,B.
+                for (unsigned int x = 0; x < width; x += 2) {
+                    const uint8_t first = src[x] > blackLevel
+                        ? static_cast<uint8_t>(src[x] - blackLevel) : 0;
+                    const uint8_t second = src[x + 1] > blackLevel
+                        ? static_cast<uint8_t>(src[x + 1] - blackLevel) : 0;
+                    if (evenRow) {
+                        local.redSum += first;
                         ++local.redCount;
-                    } else if (!evenRow && !evenCol) {
-                        local.blueSum += value;
-                        ++local.blueCount;
-                    } else {
-                        local.greenSum += value;
+                        local.greenSum += second;
                         ++local.greenCount;
+                    } else {
+                        local.greenSum += first;
+                        ++local.greenCount;
+                        local.blueSum += second;
+                        ++local.blueCount;
                     }
                 }
             }
-            local.valid = true;
-            partials[firstRow] = local;
+            partials[workerIndex] = local;
         });
 
-    uint64_t redSum = 0;
-    uint64_t greenSum = 0;
-    uint64_t blueSum = 0;
-    uint64_t redCount = 0;
-    uint64_t greenCount = 0;
-    uint64_t blueCount = 0;
+    uint64_t redSum = 0, greenSum = 0, blueSum = 0;
+    uint64_t redCount = 0, greenCount = 0, blueCount = 0;
     for (const AwbPartialStatistics &partial : partials) {
-        if (!partial.valid)
-            continue;
         redSum += partial.redSum;
         greenSum += partial.greenSum;
         blueSum += partial.blueSum;
@@ -572,26 +688,30 @@ static bool applyGrayWorldAwbParallel(std::vector<uint8_t> &bayer,
         return value < kMinGain ? kMinGain
              : value > kMaxGain ? kMaxGain : value;
     };
-
     gains.red = boundedGain(target / redMean);
     gains.green = boundedGain(target / greenMean);
     gains.blue = boundedGain(target / blueMean);
 
-    workers.parallelForRows(height,
-        [&bayer, width, &gains](unsigned int firstRow,
-                               unsigned int endRow) {
+    workers.parallelForRows(
+        height,
+        [&bayer, width, blackLevel, &gains](unsigned int firstRow,
+                                           unsigned int endRow) {
             for (unsigned int y = firstRow; y < endRow; ++y) {
-                const size_t rowOffset = static_cast<size_t>(y) * width;
+                uint8_t *row = bayer.data() + static_cast<size_t>(y) * width;
                 const bool evenRow = (y & 1U) == 0;
-                for (unsigned int x = 0; x < width; ++x) {
-                    uint8_t &sample = bayer[rowOffset + x];
-                    const bool evenCol = (x & 1U) == 0;
-                    const double gain = (evenRow && evenCol) ? gains.red
-                                       : (!evenRow && !evenCol) ? gains.blue
-                                       : gains.green;
-                    const double corrected = static_cast<double>(sample) * gain;
-                    sample = static_cast<uint8_t>(corrected >= 255.0
-                               ? 255 : corrected + 0.5);
+                for (unsigned int x = 0; x < width; x += 2) {
+                    const double gain0 = evenRow ? gains.red : gains.green;
+                    const double gain1 = evenRow ? gains.green : gains.blue;
+                    const uint8_t corrected0 = row[x] > blackLevel
+                        ? static_cast<uint8_t>(row[x] - blackLevel) : 0;
+                    const uint8_t corrected1 = row[x + 1] > blackLevel
+                        ? static_cast<uint8_t>(row[x + 1] - blackLevel) : 0;
+                    const double value0 = static_cast<double>(corrected0) * gain0;
+                    const double value1 = static_cast<double>(corrected1) * gain1;
+                    row[x] = static_cast<uint8_t>(value0 >= 255.0
+                        ? 255 : value0 + 0.5);
+                    row[x + 1] = static_cast<uint8_t>(value1 >= 255.0
+                        ? 255 : value1 + 0.5);
                 }
             }
         });
@@ -634,7 +754,7 @@ static uint8_t averageBayerNeighbors(const std::vector<uint8_t> &bayer,
                : 0;
 }
 
-static bool demosaicRggbBilinearRows(const std::vector<uint8_t> &bayer,
+static bool demosaicRggbBilinearRowsReference(const std::vector<uint8_t> &bayer,
                                      unsigned int width,
                                      unsigned int height,
                                      uint8_t *rgb,
@@ -703,6 +823,122 @@ static bool demosaicRggbBilinearRows(const std::vector<uint8_t> &bayer,
     return true;
 }
 
+/*
+ * Fast bilinear demosaic for interior pixels. Only the first/last row and
+ * first/last column use the generic bounds-checked reference calculation.
+ * Arithmetic and rounding intentionally match the reference implementation.
+ */
+static bool demosaicRggbBilinearRowsOptimized(
+    const std::vector<uint8_t> &bayer,
+    unsigned int width,
+    unsigned int height,
+    uint8_t *rgb,
+    size_t rgbStride,
+    unsigned int firstRow,
+    unsigned int endRow)
+{
+    static const int axial[][2] = {
+        { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 }
+    };
+    static const int diagonal[][2] = {
+        { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 }
+    };
+    static const int horizontal[][2] = {
+        { -1, 0 }, { 1, 0 }
+    };
+    static const int vertical[][2] = {
+        { 0, -1 }, { 0, 1 }
+    };
+
+    auto writeBorderPixel = [&](unsigned int x, unsigned int y,
+                                uint8_t *rgbRow) {
+        const uint8_t center = bayer[static_cast<size_t>(y) * width + x];
+        uint8_t red = 0, green = 0, blue = 0;
+        const bool evenRow = (y & 1U) == 0;
+        const bool evenCol = (x & 1U) == 0;
+        if (evenRow && evenCol) {
+            red = center;
+            green = averageBayerNeighbors(bayer, width, height, x, y, axial, 4);
+            blue = averageBayerNeighbors(bayer, width, height, x, y, diagonal, 4);
+        } else if (!evenRow && !evenCol) {
+            blue = center;
+            green = averageBayerNeighbors(bayer, width, height, x, y, axial, 4);
+            red = averageBayerNeighbors(bayer, width, height, x, y, diagonal, 4);
+        } else if (evenRow) {
+            green = center;
+            red = averageBayerNeighbors(bayer, width, height, x, y, horizontal, 2);
+            blue = averageBayerNeighbors(bayer, width, height, x, y, vertical, 2);
+        } else {
+            green = center;
+            blue = averageBayerNeighbors(bayer, width, height, x, y, horizontal, 2);
+            red = averageBayerNeighbors(bayer, width, height, x, y, vertical, 2);
+        }
+        const size_t out = static_cast<size_t>(x) * 3;
+        rgbRow[out] = red;
+        rgbRow[out + 1] = green;
+        rgbRow[out + 2] = blue;
+    };
+
+    for (unsigned int y = firstRow; y < endRow; ++y) {
+        uint8_t *out = rgb + static_cast<size_t>(y) * rgbStride;
+        if (y == 0 || y + 1 == height || width < 3) {
+            for (unsigned int x = 0; x < width; ++x)
+                writeBorderPixel(x, y, out);
+            continue;
+        }
+
+        const uint8_t *above = bayer.data() + static_cast<size_t>(y - 1) * width;
+        const uint8_t *current = bayer.data() + static_cast<size_t>(y) * width;
+        const uint8_t *below = bayer.data() + static_cast<size_t>(y + 1) * width;
+        writeBorderPixel(0, y, out);
+
+        const bool evenRow = (y & 1U) == 0;
+        for (unsigned int x = 1; x + 1 < width; ++x) {
+            const unsigned int left = x - 1;
+            const unsigned int right = x + 1;
+            const unsigned int outOffset = x * 3;
+            const uint8_t center = current[x];
+            uint8_t red, green, blue;
+
+            if (evenRow && ((x & 1U) == 0)) {
+                red = center;
+                const unsigned int axial = current[left] + current[right] +
+                                           above[x] + below[x];
+                const unsigned int diagonal = above[left] + above[right] +
+                                              below[left] + below[right];
+                green = static_cast<uint8_t>((axial + 2U) / 4U);
+                blue = static_cast<uint8_t>((diagonal + 2U) / 4U);
+            } else if (!evenRow && ((x & 1U) != 0)) {
+                blue = center;
+                const unsigned int axial = current[left] + current[right] +
+                                           above[x] + below[x];
+                const unsigned int diagonal = above[left] + above[right] +
+                                              below[left] + below[right];
+                green = static_cast<uint8_t>((axial + 2U) / 4U);
+                red = static_cast<uint8_t>((diagonal + 2U) / 4U);
+            } else if (evenRow) {
+                green = center;
+                red = static_cast<uint8_t>(
+                    (static_cast<unsigned int>(current[left]) + current[right] + 1U) / 2U);
+                blue = static_cast<uint8_t>(
+                    (static_cast<unsigned int>(above[x]) + below[x] + 1U) / 2U);
+            } else {
+                green = center;
+                blue = static_cast<uint8_t>(
+                    (static_cast<unsigned int>(current[left]) + current[right] + 1U) / 2U);
+                red = static_cast<uint8_t>(
+                    (static_cast<unsigned int>(above[x]) + below[x] + 1U) / 2U);
+            }
+
+            out[outOffset] = red;
+            out[outOffset + 1] = green;
+            out[outOffset + 2] = blue;
+        }
+        writeBorderPixel(width - 1, y, out);
+    }
+    return true;
+}
+
 static bool demosaicRggbBilinear(const std::vector<uint8_t> &bayer,
                                  unsigned int width,
                                  unsigned int height,
@@ -714,7 +950,7 @@ static bool demosaicRggbBilinear(const std::vector<uint8_t> &bayer,
         rgbStride < static_cast<size_t>(width) * 3)
         return false;
 
-    return demosaicRggbBilinearRows(
+    return demosaicRggbBilinearRowsReference(
         bayer, width, height, rgb, rgbStride, 0, height);
 }
 
@@ -734,7 +970,7 @@ static bool demosaicRggbBilinearParallel(const std::vector<uint8_t> &bayer,
         height,
         [&bayer, width, height, rgb, rgbStride](
             unsigned int firstRow, unsigned int endRow) {
-            demosaicRggbBilinearRows(
+            demosaicRggbBilinearRowsOptimized(
                 bayer, width, height, rgb, rgbStride, firstRow, endRow);
         });
     return true;
@@ -828,6 +1064,26 @@ static bool runDemosaicSelfTest()
         }
     }
 
+    // Non-constant, odd-sized patterned input exercises CFA parity, image
+    // edges, worker row splits and padded output stride against the reference.
+    constexpr unsigned int patternWidth = 19;
+    constexpr unsigned int patternHeight = 13;
+    constexpr size_t patternStride = patternWidth * 3 + 7;
+    std::vector<uint8_t> patternBayer(patternWidth * patternHeight);
+    for (size_t i = 0; i < patternBayer.size(); ++i)
+        patternBayer[i] = static_cast<uint8_t>((i * 37U + (i / patternWidth) * 11U) & 0xffU);
+    std::vector<uint8_t> patternReference(patternStride * patternHeight, 0xA5);
+    std::vector<uint8_t> patternOptimized = patternReference;
+    if (!demosaicRggbBilinear(patternBayer, patternWidth, patternHeight,
+                              patternReference.data(), patternStride) ||
+        !demosaicRggbBilinearParallel(patternBayer, patternWidth, patternHeight,
+                                      patternOptimized.data(), patternStride,
+                                      testWorkers) ||
+        patternReference != patternOptimized) {
+        std::cerr << "Demosaic self-test: optimized path differs from reference\n";
+        return false;
+    }
+
     std::cout << "Demosaic self-test: PASS (8x8 RGGB, RGB="
               << static_cast<unsigned int>(testRed) << ","
               << static_cast<unsigned int>(testGreen) << ","
@@ -857,34 +1113,73 @@ static bool runAwbSelfTest()
     }
 
     std::vector<uint8_t> serialBayer;
-    std::vector<uint8_t> parallelBayer;
+    std::vector<uint8_t> fusedBayer;
     std::vector<uint8_t> output(testStride * testHeight);
+    std::vector<uint8_t> blcSnapshot;
+    std::vector<AwbPartialStatistics> partials(4);
     AwbGains serialGains{};
-    AwbGains parallelGains{};
+    AwbGains fusedGains{};
     ISPWorkerPool testWorkers(4);
     if (!rgb24ToRggb8(input.data(), testWidth, testHeight, testStride,
                       serialBayer))
         return false;
+    fusedBayer = serialBayer;
     applyBlackLevel(serialBayer, blackLevel);
-    parallelBayer = serialBayer;
 
     if (!applyGrayWorldAwb(serialBayer, testWidth, testHeight, serialGains) ||
-        !applyGrayWorldAwbParallel(parallelBayer, testWidth, testHeight,
-                                   parallelGains, testWorkers))
+        !applyBlackLevelAndGrayWorldAwbParallel(
+            fusedBayer, testWidth, testHeight, blackLevel, fusedGains,
+            testWorkers, partials, &blcSnapshot))
         return false;
 
-    if (serialGains.red != parallelGains.red ||
-        serialGains.green != parallelGains.green ||
-        serialGains.blue != parallelGains.blue ||
-        serialBayer != parallelBayer) {
-        std::cerr << "AWB self-test: parallel result differs from serial reference\n";
+    if (serialGains.red != fusedGains.red ||
+        serialGains.green != fusedGains.green ||
+        serialGains.blue != fusedGains.blue ||
+        serialBayer != fusedBayer) {
+        std::cerr << "Fused BLC/AWB self-test: output differs from separate reference\n";
+        return false;
+    }
+    // The fused function must also preserve the BLC-only diagnostic image.
+    std::vector<uint8_t> expectedBlc;
+    if (!rgb24ToRggb8(input.data(), testWidth, testHeight, testStride,
+                      expectedBlc))
+        return false;
+    applyBlackLevel(expectedBlc, blackLevel);
+    if (expectedBlc != blcSnapshot) {
+        std::cerr << "Fused BLC/AWB self-test: BLC diagnostic image mismatch\n";
         return false;
     }
 
-    if (!demosaicRggbBilinear(parallelBayer, testWidth, testHeight,
+    // A varying input catches channel reduction, clipping and rounding cases
+    // that a constant-colour test alone would not exercise.
+    constexpr unsigned int variedWidth = 30;
+    constexpr unsigned int variedHeight = 18;
+    std::vector<uint8_t> variedRaw(variedWidth * variedHeight);
+    for (size_t i = 0; i < variedRaw.size(); ++i)
+        variedRaw[i] = static_cast<uint8_t>((i * 73U + (i / variedWidth) * 29U + 7U) & 0xffU);
+    std::vector<uint8_t> variedReference = variedRaw;
+    std::vector<uint8_t> variedFused = variedRaw;
+    std::vector<uint8_t> variedBlc;
+    applyBlackLevel(variedReference, blackLevel);
+    AwbGains variedReferenceGains{};
+    AwbGains variedFusedGains{};
+    if (!applyGrayWorldAwb(variedReference, variedWidth, variedHeight,
+                           variedReferenceGains) ||
+        !applyBlackLevelAndGrayWorldAwbParallel(
+            variedFused, variedWidth, variedHeight, blackLevel,
+            variedFusedGains, testWorkers, partials, &variedBlc) ||
+        variedReference != variedFused ||
+        variedReferenceGains.red != variedFusedGains.red ||
+        variedReferenceGains.green != variedFusedGains.green ||
+        variedReferenceGains.blue != variedFusedGains.blue) {
+        std::cerr << "Fused BLC/AWB self-test: varied-input output differs from reference\n";
+        return false;
+    }
+
+    if (!demosaicRggbBilinear(fusedBayer, testWidth, testHeight,
                               output.data(), testStride))
         return false;
-    const AwbGains &gains = parallelGains;
+    const AwbGains &gains = fusedGains;
 
     // After BLC the channels are 144, 104 and 64. Gray-world targets 104.
     for (unsigned int y = 0; y < testHeight; ++y) {
@@ -901,23 +1196,24 @@ static bool runAwbSelfTest()
         }
     }
 
-    std::cout << "Gray-world AWB self-test: PASS (serial and 4-worker outputs "
-              << "match byte-for-byte; 8x8 colour cast corrected; gains R="
+    std::cout << "Fused BLC/AWB self-test: PASS (matches separate reference; "
+              << "BLC diagnostic preserved; 8x8 colour cast corrected; gains R="
               << gains.red << " G=" << gains.green << " B=" << gains.blue
               << ")\n";
     return true;
 }
 
 
+/* Demonstration CCM; near-identity and not sensor-calibrated. */
+static constexpr double kColourCorrectionMatrix[3][3] = {
+    { 1.05, -0.03, -0.02 },
+    { -0.02, 1.04, -0.02 },
+    { -0.03, -0.01, 1.04 }
+};
+
 /*
- * Demonstration 3x3 colour correction matrix.
- * This is intentionally near-identity and is not sensor-calibrated.
- */
-/*
- * Process a disjoint row range of the demonstration 3x3 CCM.
- * Each worker reads and writes only its assigned RGB rows, so no pixel-level
- * locking is required. Keep double precision and the same rounding/clamping
- * as the serial implementation to preserve its output.
+ * Double-precision CCM reference implementation used by startup self-tests.
+ * The runtime pipeline uses the Q22 fixed-point fused CCM/gamma path below.
  */
 static void applyColourCorrectionMatrixRows(uint8_t *rgb,
                                             unsigned int width,
@@ -925,11 +1221,7 @@ static void applyColourCorrectionMatrixRows(uint8_t *rgb,
                                             unsigned int firstRow,
                                             unsigned int endRow)
 {
-    static constexpr double matrix[3][3] = {
-        { 1.05, -0.03, -0.02 },
-        { -0.02, 1.04, -0.02 },
-        { -0.03, -0.01, 1.04 }
-    };
+    const auto &matrix = kColourCorrectionMatrix;
 
     for (unsigned int y = firstRow; y < endRow; ++y) {
         uint8_t *row = rgb + static_cast<size_t>(y) * rgbStride;
@@ -1100,6 +1392,219 @@ static bool applyGammaCorrection(uint8_t *rgb,
         for (unsigned int x = 0; x < width * 3U; ++x)
             row[x] = lut[row[x]];
     }
+    return true;
+}
+
+/*
+ * Fixed-point representation of the demonstration CCM.
+ * Coefficients are rounded to Q22 (1.0 == 1 << 22). The largest possible
+ * absolute row accumulation for 8-bit RGB is below 1.18 billion, so signed
+ * 32-bit accumulators are safe for this matrix. Re-check this bound if the
+ * matrix or input bit depth changes.
+ *
+ * This is a near-identity demonstration matrix, not a sensor-calibrated CCM.
+ */
+static constexpr unsigned int kCcmFractionBits = 22;
+static constexpr int32_t kCcmScale = 1 << kCcmFractionBits;
+static constexpr int32_t kCcmHalfScale = kCcmScale / 2;
+static constexpr int32_t kFixedPointColourCorrectionMatrix[3][3] = {
+    { 4404019, -125829, -83886  },
+    { -83886,  4362076, -83886  },
+    { -125829, -41943, 4362076 }
+};
+constexpr int64_t kMaxAbsCcmAccumulator =
+    255LL * (4404019LL + 125829LL + 83886LL);
+static_assert(kMaxAbsCcmAccumulator <
+              std::numeric_limits<int32_t>::max(),
+              "Q22 CCM coefficients exceed signed 32-bit accumulator range");
+
+static inline uint8_t clampFixedCcmToByte(int32_t accumulator)
+{
+    if (accumulator <= 0)
+        return 0;
+    if (accumulator >= 255 * kCcmScale)
+        return 255;
+
+    // Positive values: add half an LSB before shifting for round-to-nearest.
+    return static_cast<uint8_t>(
+        (accumulator + kCcmHalfScale) >> kCcmFractionBits);
+}
+
+/*
+ * Fused Q22 fixed-point CCM + gamma pass. Every pixel is read once, corrected
+ * with integer multiply-accumulates, optionally snapshotted after CCM, then
+ * passed through the gamma LUT before being written back. The optional
+ * snapshot preserves the post-CCM/pre-gamma diagnostic image.
+ */
+static void applyCcmGammaRows(uint8_t *rgb,
+                              unsigned int width,
+                              size_t rgbStride,
+                              unsigned int firstRow,
+                              unsigned int endRow,
+                              const std::array<uint8_t, 256> &lut,
+                              uint8_t *ccmSnapshot,
+                              size_t snapshotStride)
+{
+    const auto &matrix = kFixedPointColourCorrectionMatrix;
+    for (unsigned int y = firstRow; y < endRow; ++y) {
+        uint8_t *row = rgb + static_cast<size_t>(y) * rgbStride;
+        uint8_t *snapshotRow = ccmSnapshot
+            ? ccmSnapshot + static_cast<size_t>(y) * snapshotStride : nullptr;
+        for (unsigned int x = 0; x < width; ++x) {
+            const size_t offset = static_cast<size_t>(x) * 3;
+            uint8_t *pixel = row + offset;
+            const int32_t r = pixel[0];
+            const int32_t g = pixel[1];
+            const int32_t b = pixel[2];
+
+            const int32_t correctedR = matrix[0][0] * r +
+                                       matrix[0][1] * g +
+                                       matrix[0][2] * b;
+            const int32_t correctedG = matrix[1][0] * r +
+                                       matrix[1][1] * g +
+                                       matrix[1][2] * b;
+            const int32_t correctedB = matrix[2][0] * r +
+                                       matrix[2][1] * g +
+                                       matrix[2][2] * b;
+
+            const uint8_t ccmR = clampFixedCcmToByte(correctedR);
+            const uint8_t ccmG = clampFixedCcmToByte(correctedG);
+            const uint8_t ccmB = clampFixedCcmToByte(correctedB);
+
+            // Preserve post-CCM/pre-gamma values for the diagnostic snapshot.
+            if (snapshotRow) {
+                snapshotRow[offset] = ccmR;
+                snapshotRow[offset + 1] = ccmG;
+                snapshotRow[offset + 2] = ccmB;
+            }
+
+            // Apply gamma immediately, avoiding a second full RGB traversal.
+            pixel[0] = lut[ccmR];
+            pixel[1] = lut[ccmG];
+            pixel[2] = lut[ccmB];
+        }
+    }
+}
+
+static bool applyCcmGammaParallel(uint8_t *rgb,
+                                  unsigned int width,
+                                  unsigned int height,
+                                  size_t rgbStride,
+                                  ISPWorkerPool &workers,
+                                  std::vector<uint8_t> *ccmSnapshot = nullptr)
+{
+    if (!rgb || width == 0 || height == 0 ||
+        rgbStride < static_cast<size_t>(width) * 3)
+        return false;
+
+    if (ccmSnapshot)
+        ccmSnapshot->resize(rgbStride * height);
+    const auto &lut = gammaLut();
+    uint8_t *snapshotData = ccmSnapshot ? ccmSnapshot->data() : nullptr;
+    workers.parallelForRows(
+        height,
+        [rgb, width, rgbStride, &lut, snapshotData](
+            unsigned int firstRow, unsigned int endRow) {
+            applyCcmGammaRows(rgb, width, rgbStride, firstRow, endRow,
+                              lut, snapshotData, rgbStride);
+        });
+    return true;
+}
+
+static bool runCcmGammaSelfTest()
+{
+    constexpr unsigned int width = 257;
+    constexpr unsigned int height = 193;
+    constexpr size_t stride = width * 3 + 11;
+    std::vector<uint8_t> input(stride * height, 0xCD);
+    uint32_t randomState = 0x13579BDFU;
+    for (unsigned int y = 0; y < height; ++y) {
+        for (unsigned int x = 0; x < width; ++x) {
+            const size_t p = static_cast<size_t>(y) * stride + x * 3;
+            // Deterministic varied RGB test data, including all byte ranges.
+            randomState = randomState * 1664525U + 1013904223U;
+            input[p] = static_cast<uint8_t>(randomState >> 24);
+            randomState = randomState * 1664525U + 1013904223U;
+            input[p + 1] = static_cast<uint8_t>(randomState >> 24);
+            randomState = randomState * 1664525U + 1013904223U;
+            input[p + 2] = static_cast<uint8_t>(randomState >> 24);
+        }
+    }
+
+    // Separate double-precision CCM + gamma reference.
+    std::vector<uint8_t> ccmReference = input;
+    std::vector<uint8_t> referenceOutput = input;
+    if (!applyColourCorrectionMatrix(
+            ccmReference.data(), width, height, stride))
+        return false;
+    referenceOutput = ccmReference;
+    if (!applyGammaCorrection(
+            referenceOutput.data(), width, height, stride))
+        return false;
+
+    // Runtime fixed-point fused implementation, including the optional
+    // post-CCM/pre-gamma diagnostic snapshot.
+    std::vector<uint8_t> fused = input;
+    std::vector<uint8_t> ccmSnapshot;
+    ISPWorkerPool testWorkers(4);
+    if (!applyCcmGammaParallel(fused.data(), width, height, stride,
+                               testWorkers, &ccmSnapshot)) {
+        std::cerr << "Fixed-point CCM/Gamma self-test: processing failed\n";
+        return false;
+    }
+
+    // Quantization is assessed at the CCM output, before gamma. Gamma is
+    // nonlinear and can magnify a one-DN CCM difference near black, so the
+    // final fused gamma output is checked against the LUT applied to its own
+    // snapshot, while its difference from the double reference is reported.
+    unsigned int differingCcmChannels = 0;
+    unsigned int maximumCcmError = 0;
+    unsigned int maximumGammaError = 0;
+    unsigned int differingGammaChannels = 0;
+    const auto &lut = gammaLut();
+
+    if (ccmSnapshot.size() != stride * height)
+        return false;
+
+    for (unsigned int y = 0; y < height; ++y) {
+        for (unsigned int x = 0; x < width * 3U; ++x) {
+            const size_t p = static_cast<size_t>(y) * stride + x;
+            const unsigned int fixedCcm = ccmSnapshot[p];
+            const unsigned int doubleCcm = ccmReference[p];
+            const unsigned int ccmError = fixedCcm > doubleCcm
+                ? fixedCcm - doubleCcm : doubleCcm - fixedCcm;
+            if (ccmError != 0)
+                ++differingCcmChannels;
+            maximumCcmError = std::max(maximumCcmError, ccmError);
+            if (ccmError > 1) {
+                std::cerr << "Fixed-point CCM/Gamma self-test: CCM error "
+                          << "exceeds one DN at byte " << p << " (fixed="
+                          << fixedCcm << ", reference=" << doubleCcm << ")\n";
+                return false;
+            }
+
+            const uint8_t expectedFused = lut[ccmSnapshot[p]];
+            if (fused[p] != expectedFused) {
+                std::cerr << "Fixed-point CCM/Gamma self-test: fused gamma "
+                          << "does not match LUT at byte " << p << '\n';
+                return false;
+            }
+
+            const unsigned int referenceGamma = referenceOutput[p];
+            const unsigned int gammaError = fused[p] > referenceGamma
+                ? fused[p] - referenceGamma : referenceGamma - fused[p];
+            if (gammaError != 0)
+                ++differingGammaChannels;
+            maximumGammaError = std::max(maximumGammaError, gammaError);
+        }
+    }
+
+    std::cout << "Fixed-point CCM/Gamma self-test: PASS (Q22 fixed-point; "
+              << "CCM max error=" << maximumCcmError << " DN, differing CCM "
+              << "channels=" << differingCcmChannels
+              << "; fused gamma matches LUT exactly; max final-output delta="
+              << maximumGammaError << " DN, differing output channels="
+              << differingGammaChannels << ")\n";
     return true;
 }
 
@@ -1514,16 +2019,14 @@ private:
 struct FrameProcessingTimings {
     double nv12ToRgbMs = 0.0;
     double rgbToBayerMs = 0.0;
-    double blcMs = 0.0;
-    double awbMs = 0.0;
+    double blcAwbMs = 0.0;
     double demosaicMs = 0.0;
-    double ccmMs = 0.0;
-    double gammaMs = 0.0;
+    double ccmGammaMs = 0.0;
 
     double totalIspMs() const
     {
-        return nv12ToRgbMs + rgbToBayerMs + blcMs + awbMs +
-               demosaicMs + ccmMs + gammaMs;
+        return nv12ToRgbMs + rgbToBayerMs + blcAwbMs +
+               demosaicMs + ccmGammaMs;
     }
 };
 
@@ -1534,11 +2037,9 @@ public:
     {
         nv12ToRgbMs_ += timings.nv12ToRgbMs;
         rgbToBayerMs_ += timings.rgbToBayerMs;
-        blcMs_ += timings.blcMs;
-        awbMs_ += timings.awbMs;
+        blcAwbMs_ += timings.blcAwbMs;
         demosaicMs_ += timings.demosaicMs;
-        ccmMs_ += timings.ccmMs;
-        gammaMs_ += timings.gammaMs;
+        ccmGammaMs_ += timings.ccmGammaMs;
         totalIspMs_ += timings.totalIspMs();
         ++frames_;
     }
@@ -1552,13 +2053,11 @@ public:
         std::cout << "\nProcessing timing summary (average per successfully processed frame)\n"
                   << "--------------------------------------------------------\n"
                   << "NV12 -> RGB conversion : " << nv12ToRgbMs_ / divisor << " ms\n"
-                  << "RGB -> Bayer mosaic    : " << rgbToBayerMs_ / divisor << " ms\n"
-                  << "Black-level correction : " << blcMs_ / divisor << " ms\n"
-                  << "AWB (4T statistics + apply): " << awbMs_ / divisor << " ms\n"
-                  << "Demosaicing (parallel) : " << demosaicMs_ / divisor << " ms\n"
-                  << "Colour correction (CCM, 4 workers): "
-                  << ccmMs_ / divisor << " ms\n"
-                  << "Gamma LUT               : " << gammaMs_ / divisor << " ms\n"
+                  << "RGB -> Bayer (4 workers): " << rgbToBayerMs_ / divisor << " ms\n"
+                  << "BLC + AWB (fused, 4 workers): " << blcAwbMs_ / divisor << " ms\n"
+                  << "Demosaicing (optimized, 4 workers): " << demosaicMs_ / divisor << " ms\n"
+                  << "CCM + Gamma (Q22 fixed-point fused, 4 workers): "
+                  << ccmGammaMs_ / divisor << " ms\n"
                   << "Total ISP processing   : " << totalIspMs_ / divisor << " ms\n";
 
         if (elapsedSeconds > 0.0) {
@@ -1572,11 +2071,9 @@ private:
     uint64_t frames_ = 0;
     double nv12ToRgbMs_ = 0.0;
     double rgbToBayerMs_ = 0.0;
-    double blcMs_ = 0.0;
-    double awbMs_ = 0.0;
+    double blcAwbMs_ = 0.0;
     double demosaicMs_ = 0.0;
-    double ccmMs_ = 0.0;
-    double gammaMs_ = 0.0;
+    double ccmGammaMs_ = 0.0;
     double totalIspMs_ = 0.0;
 };
 
@@ -1594,8 +2091,9 @@ public:
     {
         durationSeconds_ = durationSeconds;
         continuousMode_ = continuousMode;
-        if (!runDemosaicSelfTest() || !runAwbSelfTest() ||
-            !runCcmSelfTest() || !runGammaSelfTest())
+        if (!runBayerMosaicSelfTest() || !runDemosaicSelfTest() ||
+            !runAwbSelfTest() || !runCcmSelfTest() || !runGammaSelfTest() ||
+            !runCcmGammaSelfTest())
             return -1;
 
         CameraManager manager;
@@ -1782,6 +2280,9 @@ private:
         // Persistent workers: no thread creation/destruction in the frame path.
         constexpr unsigned int kIspWorkerCount = 4;
         ISPWorkerPool ispWorkers(kIspWorkerCount);
+        std::vector<AwbPartialStatistics> awbPartials(ispWorkers.workerCount());
+        std::vector<uint8_t> blcDiagnosticBuffer;
+        std::vector<uint8_t> ccmDiagnosticBuffer;
         TimingAccumulator timingStats;
         std::cout << "ISP worker pool: " << ispWorkers.workerCount()
                   << " persistent workers (parallel AWB, demosaic and CCM)\n";
@@ -1895,8 +2396,8 @@ private:
 
             const auto rgbToBayerStart = std::chrono::steady_clock::now();
             const bool bayerConversionOk =
-                rgb24ToRggb8(rgbBuffer.data(), width, height,
-                             rgbStride, bayerBuffer);
+                rgb24ToRggb8Parallel(rgbBuffer.data(), width, height,
+                                     rgbStride, bayerBuffer, ispWorkers);
             frameTimings.rgbToBayerMs = elapsedMilliseconds(
                 rgbToBayerStart, std::chrono::steady_clock::now());
 
@@ -1940,17 +2441,29 @@ private:
                           << " bytes)\n";
             }
 
-            // Apply black-level correction in place after preserving the
-            // uncorrected synthetic Bayer reference dump.
-            const auto blcStart = std::chrono::steady_clock::now();
-            applyBlackLevel(bayerBuffer, kBlackLevel);
-            frameTimings.blcMs = elapsedMilliseconds(
-                blcStart, std::chrono::steady_clock::now());
+            AwbGains awbGains{};
+            if (frameCount == 1)
+                blcDiagnosticBuffer.resize(bayerBuffer.size());
+
+            const auto blcAwbStart = std::chrono::steady_clock::now();
+            const bool awbOk = applyBlackLevelAndGrayWorldAwbParallel(
+                bayerBuffer, width, height, kBlackLevel, awbGains,
+                ispWorkers, awbPartials,
+                frameCount == 1 ? &blcDiagnosticBuffer : nullptr);
+            frameTimings.blcAwbMs = elapsedMilliseconds(
+                blcAwbStart, std::chrono::steady_clock::now());
+            if (!awbOk) {
+                std::cerr << "Frame " << frameCount
+                          << ": fused BLC/gray-world AWB failed "
+                          << "(invalid/zero channel mean)\n";
+                mapper.unmap();
+                captureError = true;
+                break;
+            }
 
             if (frameCount == 1) {
                 const char *correctedPath = "/tmp/isp-frame-rggb-blc.pgm";
                 std::ofstream correctedFile(correctedPath, std::ios::binary);
-
                 if (!correctedFile) {
                     std::cerr << "Unable to open corrected Bayer dump: "
                               << correctedPath << '\n';
@@ -1958,13 +2471,11 @@ private:
                     captureError = true;
                     break;
                 }
-
                 correctedFile << "P5\n" << width << " " << height << "\n255\n";
                 correctedFile.write(
-                    reinterpret_cast<const char *>(bayerBuffer.data()),
-                    static_cast<std::streamsize>(bayerBuffer.size()));
+                    reinterpret_cast<const char *>(blcDiagnosticBuffer.data()),
+                    static_cast<std::streamsize>(blcDiagnosticBuffer.size()));
                 correctedFile.close();
-
                 if (!correctedFile) {
                     std::cerr << "Failed writing corrected Bayer dump: "
                               << correctedPath << '\n';
@@ -1972,29 +2483,11 @@ private:
                     captureError = true;
                     break;
                 }
-
                 std::cout << "Applied black-level correction: "
                           << static_cast<unsigned int>(kBlackLevel)
-                          << " DN\n";
-                std::cout << "Saved BLC Bayer dump: " << correctedPath
-                          << " (" << bayerBuffer.size() << " bytes)\n";
-            }
+                          << " DN\nSaved BLC Bayer dump: " << correctedPath
+                          << " (" << blcDiagnosticBuffer.size() << " bytes)\n";
 
-            AwbGains awbGains{};
-            const auto awbStart = std::chrono::steady_clock::now();
-            const bool awbOk = applyGrayWorldAwbParallel(
-                bayerBuffer, width, height, awbGains, ispWorkers);
-            frameTimings.awbMs = elapsedMilliseconds(
-                awbStart, std::chrono::steady_clock::now());
-            if (!awbOk) {
-                std::cerr << "Frame " << frameCount
-                          << ": gray-world AWB failed (invalid/zero channel mean)\n";
-                mapper.unmap();
-                captureError = true;
-                break;
-            }
-
-            if (frameCount == 1) {
                 const char *awbPath = "/tmp/isp-frame-rggb-awb.pgm";
                 std::ofstream awbFile(awbPath, std::ios::binary);
                 if (!awbFile) {
@@ -2067,15 +2560,19 @@ private:
             }
 
 
-            const auto ccmStart = std::chrono::steady_clock::now();
-            const bool ccmOk = applyColourCorrectionMatrixParallel(
+            if (frameCount == 1)
+                ccmDiagnosticBuffer.resize(rgbSize);
+
+            const auto ccmGammaStart = std::chrono::steady_clock::now();
+            const bool ccmGammaOk = applyCcmGammaParallel(
                 demosaicedRgbBuffer.data(), width, height, rgbStride,
-                ispWorkers);
-            frameTimings.ccmMs = elapsedMilliseconds(
-                ccmStart, std::chrono::steady_clock::now());
-            if (!ccmOk) {
+                ispWorkers,
+                frameCount == 1 ? &ccmDiagnosticBuffer : nullptr);
+            frameTimings.ccmGammaMs = elapsedMilliseconds(
+                ccmGammaStart, std::chrono::steady_clock::now());
+            if (!ccmGammaOk) {
                 std::cerr << "Frame " << frameCount
-                          << ": colour correction matrix failed\n";
+                          << ": fused CCM/gamma processing failed\n";
                 mapper.unmap();
                 captureError = true;
                 break;
@@ -2091,13 +2588,11 @@ private:
                     captureError = true;
                     break;
                 }
-
                 ccmFile << "P6\n" << width << " " << height << "\n255\n";
                 ccmFile.write(
-                    reinterpret_cast<const char *>(demosaicedRgbBuffer.data()),
-                    static_cast<std::streamsize>(demosaicedRgbBuffer.size()));
+                    reinterpret_cast<const char *>(ccmDiagnosticBuffer.data()),
+                    static_cast<std::streamsize>(rgbSize));
                 ccmFile.close();
-
                 if (!ccmFile) {
                     std::cerr << "Failed writing CCM RGB image: "
                               << ccmPath << '\n';
@@ -2106,24 +2601,8 @@ private:
                     break;
                 }
                 std::cout << "Applied demonstration CCM; saved corrected RGB: "
-                          << ccmPath << " (" << demosaicedRgbBuffer.size()
-                          << " bytes)\n";
-            }
+                          << ccmPath << " (" << rgbSize << " bytes)\n";
 
-            const auto gammaStart = std::chrono::steady_clock::now();
-            const bool gammaOk = applyGammaCorrection(
-                demosaicedRgbBuffer.data(), width, height, rgbStride);
-            frameTimings.gammaMs = elapsedMilliseconds(
-                gammaStart, std::chrono::steady_clock::now());
-            if (!gammaOk) {
-                std::cerr << "Frame " << frameCount
-                          << ": gamma correction failed\n";
-                mapper.unmap();
-                captureError = true;
-                break;
-            }
-
-            if (frameCount == 1) {
                 const char *gammaPath = "/tmp/isp-frame-gamma.ppm";
                 std::ofstream gammaFile(gammaPath, std::ios::binary);
                 if (!gammaFile) {
@@ -2136,7 +2615,7 @@ private:
                 gammaFile << "P6\n" << width << " " << height << "\n255\n";
                 gammaFile.write(
                     reinterpret_cast<const char *>(demosaicedRgbBuffer.data()),
-                    static_cast<std::streamsize>(demosaicedRgbBuffer.size()));
+                    static_cast<std::streamsize>(rgbSize));
                 gammaFile.close();
                 if (!gammaFile) {
                     std::cerr << "Failed writing gamma RGB image: "
@@ -2146,8 +2625,7 @@ private:
                     break;
                 }
                 std::cout << "Applied gamma 2.2 LUT; saved output: "
-                          << gammaPath << " (" << demosaicedRgbBuffer.size()
-                          << " bytes)\n";
+                          << gammaPath << " (" << rgbSize << " bytes)\n";
             }
 
             timingStats.add(frameTimings);
@@ -2155,11 +2633,9 @@ private:
                 std::cout << "ISP timing frame " << frameCount
                           << " [ms]: NV12->RGB=" << frameTimings.nv12ToRgbMs
                           << ", RGB->Bayer=" << frameTimings.rgbToBayerMs
-                          << ", BLC=" << frameTimings.blcMs
-                          << ", AWB(4T)=" << frameTimings.awbMs
-                          << ", Demosaic(4T)=" << frameTimings.demosaicMs
-                          << ", CCM(4T)=" << frameTimings.ccmMs
-                          << ", Gamma=" << frameTimings.gammaMs
+                          << ", BLC+AWB(4T)=" << frameTimings.blcAwbMs
+                          << ", Demosaic fast(4T)=" << frameTimings.demosaicMs
+                          << ", CCM+Gamma Q22 fused(4T)=" << frameTimings.ccmGammaMs
                           << ", Total ISP=" << frameTimings.totalIspMs()
                           << '\n';
             }
