@@ -223,47 +223,28 @@ Refer to the application logs and source for the exact control handling.
 
 The repository's `evidence/` directory contains the available build, boot, camera, ISP, RTSP and stability evidence, including screenshots and text outputs.
 
-### Current ingestion-separated performance run
+### Latest 10-minute stability and performance run
 
-A 180.335-second QEMU run with the bounded ingestion queue and the final RTSP pipeline (`videoconvert n-threads=4`, I420, `jpegenc quality=80`) recorded:
+The latest ingestion-separated QEMU stability run used the final RTSP configuration (`videoconvert n-threads=4`, I420, `jpegenc quality=80`). The application completed a 600.387-second run:
 
 | Metric | Result |
 |---|---:|
-| Runtime | 180.335 s |
-| ISP-processed frames | 1,260 |
-| ISP processing throughput | 6.987 FPS |
-| Frames accepted by appsrc | 1,249 |
-| appsrc accepted throughput | 6.926 FPS |
-| GStreamer queue output | 1,189 frames |
-| Observed queue output throughput | 6.593 FPS |
-| NV12 → RGB average | 104.08 ms |
-| `videoconvert` sink-to-src average | 55.05 ms |
-| `jpegenc` sink-to-src average | 91.22 ms |
-| JPEG p95 sink-to-src | 152.94 ms |
-| Capture-completion-to-output average | 393.38 ms |
-| Capture-completion-to-output p95 | 514.12 ms |
-| Application stale-frame drops | 83 |
+| Runtime | 600.387 s (10 min) |
+| ISP-processed frames | 4,100 |
+| Application processing throughput | 6.82893 FPS |
+| Frames accepted by appsrc | 4,099 |
+| appsrc accepted throughput | 6.82726 FPS |
+| GStreamer queue output frames | 3,802 |
+| Queue output throughput | 6.33258 FPS |
+| `videoconvert` sink-to-src average / p95 | 57.97 / 74.49 ms |
+| `jpegenc` sink-to-src average / p95 | 95.60 / 161.65 ms |
+| Capture-completion-to-output average / p95 | 414.95 / 533.73 ms |
+| Stale application-queue frames dropped | 412 |
 | appsrc allocation/copy/push failures | 0 / 0 / 0 |
 
-The app queue remained bounded at depth two (four total RGB pool slots). The observed output rate is measured throughput; it is not the stream's advertised 30 fps. QEMU scheduling makes timing host/environment dependent.
+The application frame queue remained bounded at depth two, with four allocated camera buffers and four application RGB pool slots. The queue dropped stale frames to prioritize freshness; 412 drops and 412 observed sequence gaps were reported. GStreamer queue `in - out` is 297, but this count includes queued/in-flight buffers and is not an exact drop count. No appsrc allocation, copy, or push failures were reported.
 
-The earlier pre-ingestion-separation 10-minute stability result is retained below as historical evidence and is not directly comparable to this current performance run.
-
-### Historical pre-ingestion-separation stability result
-
-
-
-| Metric | Recorded result |
-|---|---:|
-| Runtime | 600.615 seconds |
-| Frames processed | 890 |
-| Application average throughput | 1.48181 FPS |
-| Observed VmSize | approximately 875212 kB |
-| Observed VmRSS / VmHWM | approximately 51140 kB |
-
-The application throughput is measured processing throughput. It is not the stream's advertised 30 fps. Memory was observed to remain stable during the sampling period; this is an observation, not a formal proof that no memory leak exists.
-
-The RTSP receiver was separately observed at approximately 2.75 decoded FPS during a 30.18-second receiver test. This is a separate measurement from the application throughput above.
+The measured application rate is not the stream's advertised 30 fps. These results are from QEMU and depend on host scheduling and virtualized execution; they should not be presented as physical Raspberry Pi performance. Memory/RSS figures were not included in this run's summary, so this result does not make a new quantitative memory-stability claim.
 
 For the userspace V4L2 restriction, the application source was checked for V4L2 userspace headers/ioctls and `v4l2-ctl` references. Review the evidence file `evidence/07-compliance/v4l2-check.txt`.
 

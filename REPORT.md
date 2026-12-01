@@ -210,80 +210,84 @@ journalctl -u isp-app.service -b --no-pager
 
 The repository's `evidence/` directory contains the available build, boot, camera, ISP, RTSP and stability screenshots and text outputs.
 
-### 10.1 Ingestion-separated performance run (Q80)
+### 10.1 Latest 10-minute ingestion-separated stability run (Q80)
 
-The final performance configuration was measured for 180.335 seconds in QEMU. The RTSP pipeline used four-thread `videoconvert`, I420, and `jpegenc quality=80`.
+The latest stability run was performed in QEMU with the final RTSP pipeline: four-thread `videoconvert`, I420 input to `jpegenc`, and JPEG quality 80. The capture ran for 600.387 seconds (approximately ten minutes) and processed 4,100 ISP frames.
 
-| Metric | Result |
-|---|---:|
-| Runtime | 180.335 s |
-| ISP-processed frames | 1,260 |
-| ISP average throughput | 6.987 FPS |
-| appsrc accepted frames | 1,249 |
-| appsrc accepted throughput | 6.926 FPS |
-| GStreamer queue output frames | 1,189 |
-| Queue output throughput | 6.593 FPS |
-| NV12 → RGB average | 104.082 ms |
-| RGB → synthetic Bayer average | 5.983 ms |
-| Fused BLC + AWB average | 71.973 ms |
-| Demosaic average | 24.413 ms |
-| Fused CCM + Gamma average | 33.936 ms |
-| `videoconvert` average / p95 | 55.054 / 70.469 ms |
-| `jpegenc` average / p95 | 91.219 / 152.942 ms |
-| Capture-completion-to-output avg / p95 | 393.383 / 514.124 ms |
-| App RGB queue wait average | 133.958 ms |
-| Callback-to-ingestion queue wait avg / p95 | 14.417 / 79.554 ms |
-| DMA-BUF sync START average | 0.034 ms |
-| DMA-BUF sync END average | 0.096 ms |
-| Request reuse/requeue average | 0.264 ms |
-| App queue stale-frame drops | 83 |
-| appsrc allocation/copy/push failures | 0 / 0 / 0 |
-
-The four camera FrameBuffers and four-slot application RGB pool were used; the application ready queue's maximum depth was two. Request-completion interval averaged 133.695 ms. The output rate is measured throughput and does not imply 30-fps processing.
-
-### 10.2 Historical pre-ingestion-separation ten-minute stability run
-
-
-
-The completed finite run recorded:
+#### Throughput and pipeline accounting
 
 | Metric | Result |
 |---|---:|
-| Runtime | 600.615 seconds |
-| Frames processed | 890 |
-| Application average throughput | 1.48181 FPS |
+| Runtime | 600.387 s |
+| ISP-processed frames | 4,100 |
+| Application processing FPS | 6.82893 |
+| appsrc accepted frames | 4,099 |
+| appsrc accepted FPS | 6.82726 |
+| GStreamer queue output frames | 3,802 |
+| GStreamer queue output FPS | 6.33258 |
+| Request-completion interval average | 132.876 ms |
+| appsrc allocation / copy / push failures | 0 / 0 / 0 |
 
-The measured application throughput is lower than the configured/advertised 30 fps stream rate. The QEMU result is not representative of physical Raspberry Pi performance.
+The queue's `in=4099` and `out=3802` counters differ by 297, but this difference includes queued/in-flight buffers and is not an exact GStreamer drop count. The application reports 412 stale frames dropped and 412 observed sequence gaps. The application queue remained bounded at a maximum depth of two; four camera FrameBuffers were allocated and four Requests were initially queued.
 
-### 10.3 Memory observations
+#### ISP processing timing (average per successfully processed frame)
 
-The recorded memory observations were:
-
-| Metric | Approximate observed value |
+| Stage | Average |
 |---|---:|
-| VmSize | 875212 kB |
-| VmRSS | 51140 kB |
-| VmHWM | 51140 kB |
+| NV12 → RGB conversion | 107.249 ms |
+| RGB → synthetic Bayer (4 workers) | 6.098 ms |
+| Fused BLC + AWB (4 workers) | 73.161 ms |
+| Optimized demosaic (4 workers) | 24.369 ms |
+| Fused Q22 fixed-point CCM + Gamma (4 workers) | 33.723 ms |
+| Reported total ISP processing | 244.600 ms |
 
-Memory remained stable during the sampled observation period. This is an observed result, not a formal proof of the absence of memory leaks.
+The reported stage total is the application's timing summary. Worker stages may execute concurrently, so the values should not be interpreted as a strict serial wall-clock sum.
 
-### 10.4 Separate RTSP receiver observation
+#### Capture ingestion, memory and output timing
 
-A separate RTSP receiver test observed approximately 2.75 decoded FPS over 30.18 seconds. This is a receiver-side measurement and must not be conflated with the application's 1.48181 FPS result from the 600.615-second run.
+| Metric | Average | p50 | p95 |
+|---|---:|---:|---:|
+| Completed-request queue wait (callback → ingestion) | 17.911 ms | 3.054 ms | 93.067 ms |
+| DMA-BUF CPU sync START | 0.032 ms | 0.023 ms | 0.041 ms |
+| DMA-BUF CPU sync END | 0.071 ms | 0.031 ms | 0.103 ms |
+| Request reuse + requeue | 0.235 ms | 0.108 ms | 0.284 ms |
+| Application RGB-frame queue wait | 145.936 ms | 151.968 ms | 244.817 ms |
+| RTSP source-lock wait | 0.00268 ms | 0.00162 ms | 0.00286 ms |
+| GStreamer buffer allocation | 0.166 ms | 0.048 ms | 0.426 ms |
+| GStreamer RGB copy | 7.845 ms | 2.382 ms | 35.545 ms |
+| appsrc push call | 0.444 ms | 0.199 ms | 1.325 ms |
+| Capture completion → output completion latency | 414.951 ms | 419.479 ms | 533.728 ms |
+| Request-completion interval | 132.876 ms | 137.678 ms | 165.067 ms |
 
-### 10.5 Other validation
+The capture accounting reported 4,518 completion callbacks, 4,515 ingested frames, 4,514 successful requeues, and a maximum completed-request queue depth of three. Appsrc accepted 4,099 frames. The run ended with `capture() returned` and reported no appsrc allocation, copy, or push failures.
+
+#### GStreamer element timing
+
+| Element | Average sink-to-src | p50 | p95 | Samples |
+|---|---:|---:|---:|---:|
+| `videoconvert` | 57.966 ms | 57.646 ms | 74.487 ms | 3,802 |
+| `jpegenc` | 95.596 ms | 83.691 ms | 161.651 ms | 3,801 |
+
+At the end of the run, zero `videoconvert` timing pairs remained pending and one JPEG timing pair remained pending. These pad-probe values represent sink-to-src elapsed time, not isolated CPU execution time.
+
+#### Stability interpretation
+
+This is the current 10-minute stability benchmark for the ingestion-separated implementation and supersedes the earlier pre-separation ten-minute figures. The application sustained approximately 6.83 ISP FPS for the measured interval, with bounded application queues, stale-frame dropping under load, and no appsrc failures in the reported counters. This supports operational stability for this run; it is not a formal leak test or proof of indefinite stability. This run's summary did not include RSS/VmHWM measurements, so no current memory-footprint conclusion is drawn from it.
+
+The configured/advertised stream rate is 30 fps, but measured processing and queue-output rates are lower. QEMU measurements are environment-dependent and are not physical Raspberry Pi performance results.
+
+### 10.2 Other validation evidence
 
 The available evidence includes:
 
-- Yocto build evidence;
-- QEMU boot screenshot;
+- Yocto build and QEMU boot evidence;
 - camera enumeration and frame-capture output;
-- ISP self-test output and a processed snapshot;
-- RTSP live playback screenshot and FFprobe output;
-- 10-minute stability summary and memory observations;
+- ISP self-test output and processed snapshot;
+- RTSP playback screenshot and FFprobe output;
+- current 10-minute stability summary;
 - V4L2 userspace source-check output.
 
-CPU average utilisation and per-stage ISP timings were not established in the recorded measurements and are not claimed here.
+CPU average utilisation and separate RSS/VmHWM measurements were not provided in the latest stability log and are not claimed as current results.
 
 ## 11. V4L2 userspace compliance
 
@@ -297,7 +301,7 @@ The intended application design uses libcamera's C++ API rather than direct V4L2
 
 ## 12. Performance decision and benchmark interpretation
 
-Quality 80 was retained after a controlled comparison with quality 85 using the same four-thread converter and I420 pipeline. In the earlier three-minute Q85 run, RTSP queue output was about 6.09 FPS and JPEG sink-to-src average was about 99.87 ms. The three-minute Q80 run measured about 6.59 FPS and 91.22 ms respectively. These are separate QEMU runs, so run-to-run scheduler variation is possible; the Q80 result was also consistent with a preceding 60-second trial.
+Quality 80 remains the selected encoder setting following earlier Q80/Q85 comparison trials. Those short comparison runs are historical tuning evidence only; the latest ten-minute Q80 stability results are reported in Section 10.1 and should be used as the current benchmark.
 
 The JPEG and converter pad-probe values are sink-to-src elapsed times, not isolated CPU execution times. ISP stage timing summaries may include work performed concurrently by persistent row workers; they should not be interpreted as a simple serial sum or a CPU utilization measurement.
 
