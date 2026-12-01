@@ -26,6 +26,7 @@
 #include <gst/rtsp-server/rtsp-server.h>
 #include <setjmp.h>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <chrono>
 #include <condition_variable>
@@ -106,6 +107,7 @@ private:
 
 struct RuntimeFrameTimings {
     double completionQueueWaitMs = 0.0;
+    double appFrameQueueWaitMs = 0.0;
     double dmaBufSyncStartMs = 0.0;
     double dmaBufSyncEndMs = 0.0;
     double rtspLockWaitMs = 0.0;
@@ -123,17 +125,13 @@ class RuntimeTimingAccumulator
 public:
     void add(const RuntimeFrameTimings &t)
     {
-        completionQueueWait_.add(t.completionQueueWaitMs);
-        dmaBufSyncStart_.add(t.dmaBufSyncStartMs);
-        dmaBufSyncEnd_.add(t.dmaBufSyncEndMs);
+        appFrameQueueWait_.add(t.appFrameQueueWaitMs);
         if (t.rtspActive) {
             rtspLockWait_.add(t.rtspLockWaitMs);
             rtspAllocate_.add(t.rtspAllocateMs);
             rtspCopy_.add(t.rtspCopyMs);
             rtspPush_.add(t.rtspPushMs);
         }
-        if (t.requeueAttempted)
-            requestRequeue_.add(t.requestRequeueMs);
         frameService_.add(t.frameServiceMs);
     }
 
@@ -141,27 +139,50 @@ public:
     {
         std::cout << "\nCapture / memory / output timing summary\n"
                   << "----------------------------------------\n";
-        completionQueueWait_.print("Completed-request queue wait");
-        dmaBufSyncStart_.print("DMA-BUF CPU sync START");
-        dmaBufSyncEnd_.print("DMA-BUF CPU sync END");
+        appFrameQueueWait_.print("Application RGB-frame queue wait");
         rtspLockWait_.print("RTSP source-lock wait");
         rtspAllocate_.print("GStreamer buffer allocation");
         rtspCopy_.print("GStreamer RGB copy");
         rtspPush_.print("appsrc push call");
+        frameService_.print("Capture-completion-to-output-complete frame latency");
+    }
+
+private:
+    DurationStats appFrameQueueWait_;
+    DurationStats rtspLockWait_;
+    DurationStats rtspAllocate_;
+    DurationStats rtspCopy_;
+    DurationStats rtspPush_;
+    DurationStats frameService_;
+};
+
+class CaptureIngestionTimingAccumulator
+{
+public:
+    void add(const RuntimeFrameTimings &t)
+    {
+        completionQueueWait_.add(t.completionQueueWaitMs);
+        dmaBufSyncStart_.add(t.dmaBufSyncStartMs);
+        dmaBufSyncEnd_.add(t.dmaBufSyncEndMs);
+        if (t.requeueAttempted)
+            requestRequeue_.add(t.requestRequeueMs);
+    }
+
+    void print() const
+    {
+        std::cout << "\nCapture-ingestion timing summary\n"
+                  << "---------------------------------\n";
+        completionQueueWait_.print("Completed-request queue wait (callback -> ingestion)");
+        dmaBufSyncStart_.print("DMA-BUF CPU sync START");
+        dmaBufSyncEnd_.print("DMA-BUF CPU sync END");
         requestRequeue_.print("Request reuse + requeue");
-        frameService_.print("Dequeued-to-output-complete frame service");
     }
 
 private:
     DurationStats completionQueueWait_;
     DurationStats dmaBufSyncStart_;
     DurationStats dmaBufSyncEnd_;
-    DurationStats rtspLockWait_;
-    DurationStats rtspAllocate_;
-    DurationStats rtspCopy_;
-    DurationStats rtspPush_;
     DurationStats requestRequeue_;
-    DurationStats frameService_;
 };
 
 class FrameBufferMapper
@@ -2045,11 +2066,11 @@ public:
             "( appsrc name=source is-live=true format=time "
             "do-timestamp=true block=false "
             "! queue name=isp_rtsp_queue max-size-buffers=2 leaky=downstream "
-            "! videoconvert name=isp_videoconvert "
+            "! videoconvert name=isp_videoconvert n-threads=4 "
             // GStreamer colorimetry tuple: full range, BT.601 matrix/transfer,
             // SMPTE 170M primaries (full-range JPEG-style YCbCr).
             "! video/x-raw,format=I420,colorimetry=1:4:16:4 "
-            "! jpegenc name=isp_jpeg_encoder quality=85 "
+            "! jpegenc name=isp_jpeg_encoder quality=80 "
             "! rtpjpegpay name=pay0 pt=26 )";
 
         gst_rtsp_media_factory_set_launch(factory, launch);
@@ -2499,6 +2520,125 @@ class Capture
         std::chrono::steady_clock::time_point completedAt;
     };
 
+    struct ProcessFrame {
+        std::vector<uint8_t> rgb;
+        uint32_t sequence = 0;
+        size_t yBytes = 0;
+        size_t uvBytes = 0;
+        uint8_t ySample0 = 0;
+        uint8_t uSample0 = 0;
+        uint8_t vSample0 = 0;
+        double nv12ToRgbMs = 0.0;
+        RuntimeFrameTimings runtimeTimings;
+        std::chrono::steady_clock::time_point completedAt{};
+        std::chrono::steady_clock::time_point ingestedAt{};
+    };
+
+    /* Fixed RGB pool plus a bounded ready queue. When full, discard the
+     * oldest not-yet-processed frame to keep live-preview latency bounded. */
+    class BoundedFrameQueue {
+    public:
+        BoundedFrameQueue(size_t frameSize, size_t slotCount, size_t queueCapacity)
+            : slots_(slotCount), queueCapacity_(queueCapacity)
+        {
+            for (size_t i = 0; i < slotCount; ++i) {
+                slots_[i].rgb.resize(frameSize);
+                free_.push(i);
+            }
+        }
+
+        size_t acquire(const std::atomic<bool> &stop)
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            for (;;) {
+                if (stop.load(std::memory_order_relaxed) || stopped_)
+                    return kInvalid;
+                if (!free_.empty()) {
+                    const size_t index = free_.front();
+                    free_.pop();
+                    return index;
+                }
+                if (!ready_.empty()) {
+                    const size_t stale = ready_.front();
+                    ready_.pop();
+                    ++dropped_;
+                    free_.push(stale);
+                    continue;
+                }
+                condition_.wait_for(lock, std::chrono::milliseconds(20));
+            }
+        }
+
+        void publish(size_t index)
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopped_) {
+                free_.push(index);
+                condition_.notify_all();
+                return;
+            }
+            while (ready_.size() >= queueCapacity_) {
+                const size_t stale = ready_.front();
+                ready_.pop();
+                free_.push(stale);
+                ++dropped_;
+            }
+            slots_[index].ingestedAt = std::chrono::steady_clock::now();
+            ready_.push(index);
+            maxDepth_ = std::max<uint64_t>(maxDepth_, ready_.size());
+            condition_.notify_all();
+        }
+
+        bool pop(size_t *index, const std::atomic<bool> &stop)
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            condition_.wait_for(lock, std::chrono::milliseconds(50), [&] {
+                return !ready_.empty() || stopped_ || stop.load(std::memory_order_relaxed);
+            });
+            if (ready_.empty())
+                return false;
+            *index = ready_.front();
+            ready_.pop();
+            return true;
+        }
+
+        void release(size_t index)
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            free_.push(index);
+            condition_.notify_all();
+        }
+
+        ProcessFrame &frame(size_t index) { return slots_[index]; }
+        void notifyAll() { condition_.notify_all(); }
+        void stop() {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopped_ = true;
+            condition_.notify_all();
+        }
+        uint64_t dropped() const {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return dropped_;
+        }
+        uint64_t maxDepth() const {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return maxDepth_;
+        }
+
+        static constexpr size_t kInvalid = static_cast<size_t>(-1);
+
+    private:
+        std::vector<ProcessFrame> slots_;
+        size_t queueCapacity_;
+        mutable std::mutex mutex_;
+        std::condition_variable condition_;
+        std::queue<size_t> free_;
+        std::queue<size_t> ready_;
+        bool stopped_ = false;
+        uint64_t dropped_ = 0;
+        uint64_t maxDepth_ = 0;
+    };
+
 public:
     int run(unsigned int durationSeconds = 0, bool continuousMode = false)
     {
@@ -2602,7 +2742,12 @@ private:
         }
 
         // Allocate once and reuse for every captured frame.
-        std::vector<uint8_t> rgbBuffer(rgbSize);
+        BoundedFrameQueue frameQueue(rgbSize, 4, 2);
+        std::atomic<bool> ingestStop{false};
+        std::atomic<bool> ingestDone{false};
+        std::atomic<bool> ingestError{false};
+        std::atomic<uint64_t> ingestedFrameCount{0};
+        std::atomic<uint64_t> processedFrameCount{0};
 
         std::vector<uint8_t> demosaicedRgbBuffer(rgbSize);
 
@@ -2730,6 +2875,7 @@ private:
         std::vector<uint8_t> ccmDiagnosticBuffer;
         TimingAccumulator timingStats;
         RuntimeTimingAccumulator runtimeTimingStats;
+        CaptureIngestionTimingAccumulator ingestionTimingStats;
         std::cout << "ISP worker pool: " << ispWorkers.workerCount()
                   << " persistent workers (parallel AWB, demosaic and CCM)\n";
 
@@ -2748,50 +2894,155 @@ private:
                        : captureTimeRemaining();
         };
 
-        while (shouldContinueCapture()) {
-            CompletedRequestEvent completedEvent;
-            {
-                std::unique_lock<std::mutex> lock(mutex_);
-                const bool ready = condition_.wait_for(
-                    lock, std::chrono::seconds(5),
-                    [this] { return !completed_.empty() || shutdownRequested; });
+        /* Ingestion thread owns completed Requests and camera DMA-BUFs. It
+         * converts/copies each frame into the bounded application RGB pool,
+         * ends CPU access, and promptly requeues the Request. */
+        std::thread ingestionThread([&]() {
+            const auto ingestMayContinue = [&]() {
+                if (ingestStop.load(std::memory_order_relaxed))
+                    return false;
+                if (continuousMode)
+                    return true;
+                if (durationSeconds == 0)
+                    return processedFrameCount.load(std::memory_order_relaxed) < 100;
+                return std::chrono::steady_clock::now() - startTime < duration;
+            };
 
-                if (!ready) {
-                    if (shutdownRequested)
+            while (ingestMayContinue()) {
+                CompletedRequestEvent event;
+                {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    condition_.wait_for(lock, std::chrono::milliseconds(100), [&] {
+                        return !completed_.empty() || ingestStop.load(std::memory_order_relaxed);
+                    });
+                    if (ingestStop.load(std::memory_order_relaxed))
                         break;
-                    std::cerr << "Timeout waiting for completed request\n";
-                    captureError = true;
+                    if (completed_.empty())
+                        continue;
+                    event = completed_.front();
+                    completed_.pop();
+                }
+
+                const auto ingestDequeuedAt = std::chrono::steady_clock::now();
+                Request *request = event.request;
+                if (!request || request->status() == Request::RequestCancelled ||
+                    request->buffers().empty()) {
+                    ingestError.store(true, std::memory_order_relaxed);
                     break;
                 }
 
-                if (completed_.empty() && shutdownRequested)
+                FrameBuffer *buffer = request->buffers().begin()->second;
+                const auto mapperIt = bufferMappers.find(buffer);
+                if (mapperIt == bufferMappers.end() || !mapperIt->second) {
+                    std::cerr << "Ingestion: no persistent mapper for completed FrameBuffer\n";
+                    ingestError.store(true, std::memory_order_relaxed);
                     break;
+                }
 
-                completedEvent = completed_.front();
-                completed_.pop();
+                const size_t slot = frameQueue.acquire(ingestStop);
+                if (slot == BoundedFrameQueue::kInvalid)
+                    break;
+                ProcessFrame &frame = frameQueue.frame(slot);
+                RuntimeFrameTimings rt;
+                rt.completionQueueWaitMs = elapsedMilliseconds(event.completedAt, ingestDequeuedAt);
+                FrameBufferMapper &mapper = *mapperIt->second;
+                if (!mapper.beginCpuRead(buffer, &rt.dmaBufSyncStartMs)) {
+                    frameQueue.release(slot);
+                    ingestError.store(true, std::memory_order_relaxed);
+                    break;
+                }
+
+                const uint8_t *y = mapper.planeData(0);
+                const uint8_t *uv = mapper.planeData(1);
+                frame.yBytes = mapper.planeBytesUsed(0);
+                frame.uvBytes = mapper.planeBytesUsed(1);
+                if (!y || !uv || frame.yBytes == 0 || frame.uvBytes == 0) {
+                    mapper.endCpuRead(&rt.dmaBufSyncEndMs);
+                    frameQueue.release(slot);
+                    ingestError.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                const size_t requiredY = static_cast<size_t>(yStride) * height;
+                const size_t requiredUV = static_cast<size_t>(yStride) * (height / 2);
+                if (frame.yBytes < requiredY || frame.uvBytes < requiredUV) {
+                    std::cerr << "Ingestion: NV12 plane size mismatch\n";
+                    mapper.endCpuRead(&rt.dmaBufSyncEndMs);
+                    frameQueue.release(slot);
+                    ingestError.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                frame.ySample0 = y[0];
+                frame.uSample0 = uv[0];
+                frame.vSample0 = uv[1];
+                frame.sequence = buffer->metadata().sequence;
+                frame.completedAt = event.completedAt;
+
+                const auto convertStarted = std::chrono::steady_clock::now();
+                const int convertResult = libyuv::NV12ToRGB24(
+                    y, static_cast<int>(yStride), uv, static_cast<int>(yStride),
+                    frame.rgb.data(), static_cast<int>(rgbStride),
+                    static_cast<int>(width), static_cast<int>(height));
+                frame.nv12ToRgbMs = elapsedMilliseconds(convertStarted, std::chrono::steady_clock::now());
+                if (convertResult != 0) {
+                    std::cerr << "Ingestion: NV12->RGB conversion failed: " << convertResult << '\n';
+                    mapper.endCpuRead(&rt.dmaBufSyncEndMs);
+                    frameQueue.release(slot);
+                    ingestError.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                if (!mapper.endCpuRead(&rt.dmaBufSyncEndMs)) {
+                    frameQueue.release(slot);
+                    ingestError.store(true, std::memory_order_relaxed);
+                    break;
+                }
+
+                if (ingestMayContinue()) {
+                    const auto rqStarted = std::chrono::steady_clock::now();
+                    rt.requeueAttempted = true;
+                    request->reuse(Request::ReuseBuffers);
+                    if (camera_->queueRequest(request)) {
+                        rt.requestRequeueMs = elapsedMilliseconds(rqStarted, std::chrono::steady_clock::now());
+                        frameQueue.release(slot);
+                        ingestError.store(true, std::memory_order_relaxed);
+                        std::cerr << "Ingestion: failed to requeue Request\n";
+                        break;
+                    }
+                    rt.requestRequeueMs = elapsedMilliseconds(rqStarted, std::chrono::steady_clock::now());
+                    ++successfullyRequeuedRequests;
+                }
+                frame.runtimeTimings = rt;
+                ingestionTimingStats.add(rt);
+                frameQueue.publish(slot);
+                ++ingestedFrameCount;
             }
+            ingestDone.store(true, std::memory_order_relaxed);
+            frameQueue.notifyAll();
+            condition_.notify_all();
+        });
 
-            const auto frameDequeuedAt = std::chrono::steady_clock::now();
-            RuntimeFrameTimings runtimeTimings;
-            runtimeTimings.completionQueueWaitMs = elapsedMilliseconds(
-                completedEvent.completedAt, frameDequeuedAt);
-            Request *request = completedEvent.request;
-            if (!request) {
-                std::cerr << "Completion queue contained a null Request\n";
-                captureError = true;
-                break;
+        while (shouldContinueCapture()) {
+            size_t frameSlot = BoundedFrameQueue::kInvalid;
+            if (!frameQueue.pop(&frameSlot, ingestStop)) {
+                if (ingestDone.load(std::memory_order_relaxed) || shutdownRequested)
+                    break;
+                continue;
             }
-
-            if (request->status() == Request::RequestCancelled) {
-                std::cerr << "Request cancelled\n";
-                captureError = true;
-                break;
-            }
-
-            ++frameCount;
+            ProcessFrame &capturedFrame = frameQueue.frame(frameSlot);
+            std::vector<uint8_t> &rgbBuffer = capturedFrame.rgb;
+            RuntimeFrameTimings runtimeTimings = capturedFrame.runtimeTimings;
+            runtimeTimings.appFrameQueueWaitMs = elapsedMilliseconds(
+                capturedFrame.ingestedAt, std::chrono::steady_clock::now());
+            runtimeTimings.rtspActive = false;
+            runtimeTimings.frameServiceMs = 0.0;
+            const auto frameServiceStart = capturedFrame.completedAt;
             FrameProcessingTimings frameTimings;
-            FrameBuffer *buffer = request->buffers().begin()->second;
-            const uint32_t sequence = buffer->metadata().sequence;
+            frameTimings.nv12ToRgbMs = capturedFrame.nv12ToRgbMs;
+            const uint32_t sequence = capturedFrame.sequence;
+            const size_t yBytes = capturedFrame.yBytes;
+            const size_t uvBytes = capturedFrame.uvBytes;
+            const uint8_t ySample0 = capturedFrame.ySample0;
+            const uint8_t uSample0 = capturedFrame.uSample0;
+            const uint8_t vSample0 = capturedFrame.vSample0;
             if (havePreviousSequence) {
                 const uint32_t delta = sequence - previousSequence;
                 if (delta > 1U && delta < 0x80000000U)
@@ -2799,83 +3050,8 @@ private:
             }
             previousSequence = sequence;
             havePreviousSequence = true;
-
-            const auto mapperIt = bufferMappers.find(buffer);
-            if (mapperIt == bufferMappers.end() || !mapperIt->second) {
-                std::cerr << "No persistent mapper found for completed FrameBuffer\n";
-                captureError = true;
-                break;
-            }
-            FrameBufferMapper &mapper = *mapperIt->second;
-            if (!mapper.beginCpuRead(buffer, &runtimeTimings.dmaBufSyncStartMs)) {
-                captureError = true;
-                break;
-            }
-
-            const uint8_t *y = mapper.planeData(0);
-            const uint8_t *uv = mapper.planeData(1);
-            const size_t yBytes = mapper.planeBytesUsed(0);
-            const size_t uvBytes = mapper.planeBytesUsed(1);
-            if (!y || !uv || yBytes == 0 || uvBytes == 0) {
-                std::cerr << "Frame " << frameCount
-                          << ": empty NV12 plane data\n";
-                mapper.endCpuRead(&runtimeTimings.dmaBufSyncEndMs);
-                captureError = true;
-                break;
-            }
-            // Preserve diagnostic samples before ending CPU access to DMA-BUF.
-            const uint8_t ySample0 = y[0];
-            const uint8_t uSample0 = uv[0];
-            const uint8_t vSample0 = uv[1];
-
-            const size_t requiredYBytes =
-                static_cast<size_t>(yStride) * height;
-            const size_t requiredUVBytes =
-                static_cast<size_t>(yStride) * (height / 2);
-
-            if (yBytes < requiredYBytes || uvBytes < requiredUVBytes) {
-                std::cerr << "Frame " << frameCount
-                          << ": NV12 data is smaller than expected "
-                          << "(Y=" << yBytes << "/" << requiredYBytes
-                          << ", UV=" << uvBytes << "/" << requiredUVBytes
-                          << ")\n";
-                mapper.endCpuRead();
-                captureError = true;
-                break;
-            }
-
-            // Time only the pixel-format conversion, excluding DMA-BUF mapping.
-            const auto nv12Start = std::chrono::steady_clock::now();
-            // NV12 uses equal Y and UV row strides; UV is interleaved.
-            const int conversionResult = libyuv::NV12ToRGB24(
-                y,
-                static_cast<int>(yStride),
-                uv,
-                static_cast<int>(yStride),
-                rgbBuffer.data(),
-                static_cast<int>(rgbStride),
-                static_cast<int>(width),
-                static_cast<int>(height));
-            frameTimings.nv12ToRgbMs = elapsedMilliseconds(
-                nv12Start, std::chrono::steady_clock::now());
-
-            if (conversionResult != 0) {
-                std::cerr << "Frame " << frameCount
-                          << ": libyuv NV12ToRGB24 failed with code "
-                          << conversionResult << '\n';
-                mapper.endCpuRead(&runtimeTimings.dmaBufSyncEndMs);
-                captureError = true;
-                break;
-            }
-
-            // The NV12 source is no longer needed after conversion to rgbBuffer.
-            // End CPU access now; keep only the persistent virtual mappings.
-            if (!mapper.endCpuRead(&runtimeTimings.dmaBufSyncEndMs)) {
-                std::cerr << "Frame " << frameCount
-                          << ": DMA-BUF CPU sync END failed\n";
-                captureError = true;
-                break;
-            }
+            ++frameCount;
+            processedFrameCount.store(frameCount, std::memory_order_relaxed);
 
             const auto rgbToBayerStart = std::chrono::steady_clock::now();
             const bool bayerConversionOk =
@@ -2888,7 +3064,6 @@ private:
                 bayerBuffer.size() != bayerSize) {
                 std::cerr << "Frame " << frameCount
                           << ": RGB24 to RGGB Bayer conversion failed\n";
-                mapper.endCpuRead();
                 captureError = true;
                 break;
             }
@@ -2900,8 +3075,7 @@ private:
                 if (!bayerFile) {
                     std::cerr << "Unable to open Bayer dump: "
                               << bayerPath << '\n';
-                    mapper.endCpuRead();
-                    captureError = true;
+                        captureError = true;
                     break;
                 }
 
@@ -2914,8 +3088,7 @@ private:
                 if (!bayerFile) {
                     std::cerr << "Failed writing Bayer dump: "
                               << bayerPath << '\n';
-                    mapper.endCpuRead();
-                    captureError = true;
+                        captureError = true;
                     break;
                 }
 
@@ -2939,7 +3112,6 @@ private:
                 std::cerr << "Frame " << frameCount
                           << ": fused BLC/gray-world AWB failed "
                           << "(invalid/zero channel mean)\n";
-                mapper.endCpuRead();
                 captureError = true;
                 break;
             }
@@ -2950,8 +3122,7 @@ private:
                 if (!correctedFile) {
                     std::cerr << "Unable to open corrected Bayer dump: "
                               << correctedPath << '\n';
-                    mapper.endCpuRead();
-                    captureError = true;
+                        captureError = true;
                     break;
                 }
                 correctedFile << "P5\n" << width << " " << height << "\n255\n";
@@ -2962,8 +3133,7 @@ private:
                 if (!correctedFile) {
                     std::cerr << "Failed writing corrected Bayer dump: "
                               << correctedPath << '\n';
-                    mapper.endCpuRead();
-                    captureError = true;
+                        captureError = true;
                     break;
                 }
                 std::cout << "Applied black-level correction: "
@@ -2976,8 +3146,7 @@ private:
                 if (!awbFile) {
                     std::cerr << "Unable to open AWB Bayer dump: "
                               << awbPath << '\n';
-                    mapper.endCpuRead();
-                    captureError = true;
+                        captureError = true;
                     break;
                 }
                 awbFile << "P5\n" << width << " " << height << "\n255\n";
@@ -2987,8 +3156,7 @@ private:
                 if (!awbFile) {
                     std::cerr << "Failed writing AWB Bayer dump: "
                               << awbPath << '\n';
-                    mapper.endCpuRead();
-                    captureError = true;
+                        captureError = true;
                     break;
                 }
                 std::cout << "Applied gray-world AWB gains: R=" << awbGains.red
@@ -3005,7 +3173,6 @@ private:
             if (!demosaicOk) {
                 std::cerr << "Frame " << frameCount
                           << ": bilinear demosaicing failed\n";
-                mapper.endCpuRead();
                 captureError = true;
                 break;
             }
@@ -3017,8 +3184,7 @@ private:
                 if (!demosaicFile) {
                     std::cerr << "Unable to open demosaiced RGB image: "
                               << demosaicPath << '\n';
-                    mapper.endCpuRead();
-                    captureError = true;
+                        captureError = true;
                     break;
                 }
 
@@ -3032,8 +3198,7 @@ private:
                 if (!demosaicFile) {
                     std::cerr << "Failed writing demosaiced RGB image: "
                               << demosaicPath << '\n';
-                    mapper.endCpuRead();
-                    captureError = true;
+                        captureError = true;
                     break;
                 }
 
@@ -3056,7 +3221,6 @@ private:
             if (!ccmGammaOk) {
                 std::cerr << "Frame " << frameCount
                           << ": fused CCM/gamma processing failed\n";
-                mapper.endCpuRead();
                 captureError = true;
                 break;
             }
@@ -3067,8 +3231,7 @@ private:
                 if (!ccmFile) {
                     std::cerr << "Unable to open CCM RGB image: "
                               << ccmPath << '\n';
-                    mapper.endCpuRead();
-                    captureError = true;
+                        captureError = true;
                     break;
                 }
                 ccmFile << "P6\n" << width << " " << height << "\n255\n";
@@ -3079,8 +3242,7 @@ private:
                 if (!ccmFile) {
                     std::cerr << "Failed writing CCM RGB image: "
                               << ccmPath << '\n';
-                    mapper.endCpuRead();
-                    captureError = true;
+                        captureError = true;
                     break;
                 }
                 std::cout << "Applied demonstration CCM; saved corrected RGB: "
@@ -3091,8 +3253,7 @@ private:
                 if (!gammaFile) {
                     std::cerr << "Unable to open gamma RGB image: "
                               << gammaPath << '\n';
-                    mapper.endCpuRead();
-                    captureError = true;
+                        captureError = true;
                     break;
                 }
                 gammaFile << "P6\n" << width << " " << height << "\n255\n";
@@ -3103,8 +3264,7 @@ private:
                 if (!gammaFile) {
                     std::cerr << "Failed writing gamma RGB image: "
                               << gammaPath << '\n';
-                    mapper.endCpuRead();
-                    captureError = true;
+                        captureError = true;
                     break;
                 }
                 std::cout << "Applied gamma 2.2 LUT; saved output: "
@@ -3159,8 +3319,7 @@ private:
                 if (!snapshot) {
                     std::cerr << "Unable to open snapshot file: "
                               << snapshotPath << '\n';
-                    mapper.endCpuRead();
-                    captureError = true;
+                        captureError = true;
                     break;
                 }
 
@@ -3173,8 +3332,7 @@ private:
                 if (!snapshot) {
                     std::cerr << "Failed writing RGB snapshot: "
                               << snapshotPath << '\n';
-                    mapper.endCpuRead();
-                    captureError = true;
+                        captureError = true;
                     break;
                 }
 
@@ -3217,30 +3375,20 @@ private:
             runtimeTimings.rtspCopyMs = rtspTimings.copyMs;
             runtimeTimings.rtspPushMs = rtspTimings.pushMs;
 
-            // DMA-BUF CPU access already ended immediately after NV12->RGB.
-            // The persistent mapping remains valid until shutdown.
-            if (shouldContinueCapture()) {
-                const auto requeueStarted = std::chrono::steady_clock::now();
-                runtimeTimings.requeueAttempted = true;
-                request->reuse(Request::ReuseBuffers);
-                if (camera_->queueRequest(request)) {
-                    runtimeTimings.requestRequeueMs = elapsedMilliseconds(
-                        requeueStarted, std::chrono::steady_clock::now());
-                    runtimeTimings.frameServiceMs = elapsedMilliseconds(
-                        frameDequeuedAt, std::chrono::steady_clock::now());
-                    runtimeTimingStats.add(runtimeTimings);
-                    std::cerr << "Failed to requeue request\n";
-                    captureError = true;
-                    break;
-                }
-                runtimeTimings.requestRequeueMs = elapsedMilliseconds(
-                    requeueStarted, std::chrono::steady_clock::now());
-                ++successfullyRequeuedRequests;
-            }
+            // The Request was already recycled after the NV12->RGB copy above.
             runtimeTimings.frameServiceMs = elapsedMilliseconds(
-                frameDequeuedAt, std::chrono::steady_clock::now());
+                frameServiceStart, std::chrono::steady_clock::now());
             runtimeTimingStats.add(runtimeTimings);
+            frameQueue.release(frameSlot);
         }
+
+        ingestStop.store(true, std::memory_order_relaxed);
+        frameQueue.stop();
+        condition_.notify_all();
+        if (ingestionThread.joinable())
+            ingestionThread.join();
+        if (ingestError.load(std::memory_order_relaxed))
+            captureError = true;
 
         std::cerr << "Shutdown: stopping camera\n";
         camera_->stop();
@@ -3268,13 +3416,14 @@ private:
             std::chrono::duration<double>(endTime - startTime).count();
 
         std::cout << "\nCapture summary\n"
-                  << "Captured frames: " << frameCount << '\n'
+                  << "ISP-processed frames: " << frameCount << '\n'
                   << "Elapsed time: " << elapsed << " seconds\n";
 
         if (elapsed > 0)
             std::cout << "Average FPS: " << frameCount / elapsed << '\n';
 
         timingStats.printSummary(elapsed, frameCount);
+        ingestionTimingStats.print();
         runtimeTimingStats.print();
         completionIntervalStats_.print("Request-completion interval");
         std::cout << "\nCapture queue / Request diagnostics\n"
@@ -3285,6 +3434,9 @@ private:
                   << successfullyRequeuedRequests << '\n'
                   << "Request-completed callbacks: " << requestCompletionCount_ << '\n'
                   << "Maximum completed-queue depth: " << maxCompletedQueueDepth_ << '\n'
+                  << "Ingested frames: " << ingestedFrameCount.load() << '\n'
+                  << "Application frame-queue max depth: " << frameQueue.maxDepth() << '\n'
+                  << "Application frame-queue dropped (stale) frames: " << frameQueue.dropped() << '\n'
                   << "Observed frame-sequence gaps: " << processedSequenceGaps << '\n';
         rtsp.printStats(elapsed);
 

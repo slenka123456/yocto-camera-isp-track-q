@@ -13,11 +13,11 @@ Track Q implementation of the Camera ISP assignment. The project builds a Yocto 
 - **Image target:** `isp-image`
 - **Camera source:** libcamera 0.4.0 virtual pipeline
 - **Application:** C++17, CMake, libcamera C++ API
-- **Output:** GStreamer RTSP server carrying MJPEG
+- **Output:** GStreamer RTSP server carrying MJPEG (I420 input to `jpegenc`, quality 80)
 - **Init system:** systemd
 - **Development host used:** Ubuntu Server 24.04 ARM64 virtual machine on an Apple M4 Mac
 
-The QEMU virtual camera provides NV12 frames rather than a physical sensor's RAW Bayer stream. The application converts the virtual input and creates a synthetic RGGB Bayer mosaic so that the software ISP stages can be exercised. This is a software test path, not a simulation of a physical sensor's analogue or optical behaviour.
+The capture path now separates libcamera request completion from frame ingestion and ISP processing. The QEMU virtual camera provides NV12 frames rather than a physical sensor's RAW Bayer stream. The application converts the virtual input and creates a synthetic RGGB Bayer mosaic so that the software ISP stages can be exercised. This is a software test path, not a simulation of a physical sensor's analogue or optical behaviour.
 
 ## 2. Repository contents
 
@@ -172,7 +172,7 @@ ffprobe -rtsp_transport tcp \
   rtsp://192.168.64.2:8554/isp
 ```
 
-The tested stream was MJPEG at 1920×1080 and advertised 30 fps. FFprobe reported `yuvj420p`, `color_range=pc`, and `color_space=bt470bg`; transfer characteristics and colour primaries were reported as unknown.
+The tested stream was MJPEG at 1920×1080 and advertised 30 fps. The current RTSP pipeline uses four-thread `videoconvert`, full-range I420 caps, `jpegenc quality=80`, and RTP/JPEG packetisation. FFprobe reported `yuvj420p`, `color_range=pc`, and `color_space=bt470bg`; transfer characteristics and colour primaries were reported as unknown.
 
 The application supports a `SIGUSR1` snapshot trigger. In the tested implementation it writes JPEG and PNG snapshots under `/tmp` in the guest. For example:
 
@@ -183,7 +183,25 @@ ls -lh /tmp/isp-snapshot.jpg /tmp/isp-snapshot.png
 
 The checked-in evidence includes a processed JPEG snapshot.
 
-## 8. Software ISP stages
+## 8. Capture ingestion and frame ownership
+
+The capture callback is intentionally lightweight: it records the completion timestamp, queues the completed `Request`, updates callback/queue diagnostics, and signals the ingestion thread. It does not perform image conversion or ISP work.
+
+A dedicated ingestion thread owns completed Requests and camera DMA-BUF access. For each completed frame it:
+
+1. dequeues the completion event and records callback-to-ingestion queue wait;
+2. acquires a slot from a preallocated application RGB frame pool;
+3. begins DMA-BUF CPU read access and validates NV12 plane metadata/size;
+4. converts NV12 to packed RGB24 using libyuv;
+5. ends DMA-BUF CPU access;
+6. promptly reuses and requeues the libcamera Request;
+7. publishes the RGB frame to the bounded application queue.
+
+The RGB pool contains four preallocated frame slots and the ready queue capacity is two. When pressure requires a slot, the queue discards the oldest not-yet-processed frame, favouring current live-view frames over stale backlog. The ISP processing loop consumes published RGB frames separately. This is a bounded-copy pipeline, not an end-to-end zero-copy claim: NV12-to-RGB conversion and subsequent ISP/output operations necessarily move or transform pixels.
+
+Persistent DMA-BUF mappings are established for the allocated camera buffers and reused across frames; CPU access is bracketed by `DMA_BUF_IOCTL_SYNC` START/END. The Request is requeued after the application-owned RGB copy, so the camera buffer is not held throughout ISP processing or RTSP encoding.
+
+## 9. Software ISP stages
 
 The application implements the following software stages:
 
@@ -195,17 +213,45 @@ The application implements the following software stages:
 
 The virtual source does not supply RAW Bayer. The Bayer mosaic is generated in software from the virtual image data. This limitation is central to interpreting the results.
 
-## 9. Camera controls
+## 10. Camera controls
 
 The application queries the camera's `ControlInfoMap` and applies controls only when advertised by the selected virtual camera. In the tested virtual pipeline, `FrameDurationLimits` was available and configured when supported. The virtual camera exposed a limited control set; physical-sensor controls such as exposure, analogue gain, brightness, contrast and AE/AWB controls were not available in the tested control map.
 
 Refer to the application logs and source for the exact control handling.
 
-## 10. Validation evidence
+## 11. Validation evidence
 
 The repository's `evidence/` directory contains the available build, boot, camera, ISP, RTSP and stability evidence, including screenshots and text outputs.
 
-Recorded stability result from the completed 10-minute run:
+### Current ingestion-separated performance run
+
+A 180.335-second QEMU run with the bounded ingestion queue and the final RTSP pipeline (`videoconvert n-threads=4`, I420, `jpegenc quality=80`) recorded:
+
+| Metric | Result |
+|---|---:|
+| Runtime | 180.335 s |
+| ISP-processed frames | 1,260 |
+| ISP processing throughput | 6.987 FPS |
+| Frames accepted by appsrc | 1,249 |
+| appsrc accepted throughput | 6.926 FPS |
+| GStreamer queue output | 1,189 frames |
+| Observed queue output throughput | 6.593 FPS |
+| NV12 → RGB average | 104.08 ms |
+| `videoconvert` sink-to-src average | 55.05 ms |
+| `jpegenc` sink-to-src average | 91.22 ms |
+| JPEG p95 sink-to-src | 152.94 ms |
+| Capture-completion-to-output average | 393.38 ms |
+| Capture-completion-to-output p95 | 514.12 ms |
+| Application stale-frame drops | 83 |
+| appsrc allocation/copy/push failures | 0 / 0 / 0 |
+
+The app queue remained bounded at depth two (four total RGB pool slots). The observed output rate is measured throughput; it is not the stream's advertised 30 fps. QEMU scheduling makes timing host/environment dependent.
+
+The earlier pre-ingestion-separation 10-minute stability result is retained below as historical evidence and is not directly comparable to this current performance run.
+
+### Historical pre-ingestion-separation stability result
+
+
 
 | Metric | Recorded result |
 |---|---:|
@@ -221,7 +267,7 @@ The RTSP receiver was separately observed at approximately 2.75 decoded FPS duri
 
 For the userspace V4L2 restriction, the application source was checked for V4L2 userspace headers/ioctls and `v4l2-ctl` references. Review the evidence file `evidence/07-compliance/v4l2-check.txt`.
 
-## 11. Known limitations
+## 12. Known limitations
 
 - QEMU virtual-camera timings are not representative of Raspberry Pi hardware.
 - The virtual source provides NV12, not sensor RAW Bayer. The application creates a synthetic Bayer mosaic for the software ISP stages.
@@ -231,7 +277,7 @@ For the userspace V4L2 restriction, the application source was checked for V4L2 
 - This Track Q implementation does not validate Raspberry Pi CSI, sensor tuning/IPA, hardware ISP or hardware encoder behaviour.
 - The KAS configuration uses Scarthgap branch names rather than immutable commit pins; future upstream branch movement can affect a fresh build.
 
-## 12. Reproduction and submission notes
+## 13. Reproduction and submission notes
 
 - **Public repository:** https://github.com/slenka123456/yocto-camera-isp-track-q
 - **KAS configuration:** `kas/isp-qemu.yml`
@@ -248,7 +294,7 @@ For a checksum of a locally built image:
 sha256sum build/tmp/deploy/images/qemuarm64/isp-image-qemuarm64.rootfs.ext4
 ```
 
-## 13. Further work
+## 14. Further work
 
 - Pin external layer commits with a KAS lockfile to make future builds more deterministic.
 - Profile and optimise the software ISP stages, including NEON or multithreading, and report measured before/after results.

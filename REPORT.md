@@ -72,21 +72,23 @@ flowchart TD
     B --> C["systemd: isp-app.service"]
     C --> D["libcamera C++ application"]
     D --> E["libcamera virtual camera"]
-    E --> F["NV12 frame buffers"]
-    F --> G["DMA-BUF FD / mapping / frame access"]
-    G --> H["NV12 to RGB conversion"]
-    H --> I["Synthetic RGGB Bayer mosaic"]
-    I --> J["Black-level correction"]
-    J --> K["Gray-world AWB"]
-    K --> L["Bilinear demosaic"]
-    L --> M["3x3 CCM"]
-    M --> N["Gamma LUT"]
-    N --> O["Processed RGB frame"]
-    O --> P["GStreamer appsrc"]
-    P --> Q["Format conversion and JPEG encoding"]
-    Q --> R["RTP/JPEG payloader"]
-    R --> S["RTSP stream"]
-    O --> T["PNG / JPEG snapshot"]
+    E --> F["NV12 FrameBuffers / DMA-BUF"]
+    F --> G["Completion callback: timestamp + enqueue Request"]
+    G --> H["Dedicated ingestion thread"]
+    H --> I["DMA-BUF CPU sync + NV12 to RGB24"]
+    I --> J["End CPU access + promptly requeue Request"]
+    J --> K["4-slot RGB pool / bounded ready queue (capacity 2)"]
+    K --> L["ISP processing loop / 4 persistent row workers"]
+    L --> M["Synthetic RGGB Bayer"]
+    M --> N["BLC + gray-world AWB"]
+    N --> O["Bilinear demosaic"]
+    O --> P["3x3 CCM + Gamma LUT"]
+    P --> Q["Processed RGB frame"]
+    Q --> R["GStreamer appsrc / bounded leaky queue"]
+    R --> S["videoconvert (4 threads) + I420"]
+    S --> T["JPEG quality 80 + RTP/JPEG"]
+    T --> U["RTSP stream"]
+    Q --> V["PNG / JPEG snapshot"]
 ```
 
 The virtual camera supplies NV12 test-pattern frames, not a physical sensor's RAW Bayer data. The application converts the virtual input to RGB and constructs a synthetic RGGB Bayer mosaic before running the Bayer-oriented software ISP stages.
@@ -122,35 +124,45 @@ The processing path performs data transformations and writes into output buffers
 
 The implementation should therefore not be described as end-to-end zero-copy. DMA-BUF is used for buffer sharing/access where supported, while image processing and format conversion require data movement.
 
-## 5. Software ISP
+## 5. Capture callback and ingestion separation
+
+The current implementation separates libcamera's request-completion callback from the work that consumes completed buffers. The callback timestamps and enqueues a small completion event, updates queue diagnostics, and notifies the ingestion thread; it does not run the NV12 conversion or ISP stages.
+
+The dedicated ingestion thread owns completed Requests and DMA-BUF access. It uses persistent per-FrameBuffer mappings, performs CPU synchronization with `DMA_BUF_IOCTL_SYNC`, validates the NV12 plane metadata, converts NV12 to RGB24 using libyuv into a preallocated application-owned frame slot, ends CPU access, and promptly requeues the Request. Only the RGB frame is handed to the ISP processing loop.
+
+The application RGB pool is fixed at four slots with a ready-queue capacity of two. On queue pressure, the oldest waiting frame is discarded so that a live stream does not accumulate an unbounded stale backlog. Queue depth, stale drops, sequence gaps, callback-to-ingestion wait, DMA-BUF synchronization, Request requeue, application queue wait, appsrc copy/push and output latency are measured.
+
+This is a bounded buffer-copy design, not end-to-end zero-copy. The virtual camera buffer is copied/converted into application-owned RGB, and the ISP and streaming path perform additional transforms/copies.
+
+## 6. Software ISP
 
 The software ISP is implemented in the application and consists of the following stages.
 
-### 5.1 Black-level correction
+### 6.1 Black-level correction
 
 A configured black offset is subtracted from input samples, with values constrained to the valid sample range. This models a simplified black-level correction stage.
 
-### 5.2 Gray-world auto white balance
+### 6.2 Gray-world auto white balance
 
 The application estimates channel averages and calculates bounded gains to bring average colour channels toward a neutral balance. This is a gray-world approximation, not a sensor-specific AWB algorithm.
 
-### 5.3 Bilinear demosaic
+### 6.3 Bilinear demosaic
 
 The application treats the generated input as an RGGB Bayer mosaic and interpolates missing colour components using bilinear neighbourhood interpolation to produce RGB pixels.
 
-### 5.4 Colour correction matrix
+### 6.4 Colour correction matrix
 
 A 3×3 near-identity colour correction matrix is applied to RGB values. The matrix is a demonstration transform, not a camera-calibrated CCM.
 
-### 5.5 Gamma
+### 6.5 Gamma
 
 A lookup table applies the configured gamma transfer function to the corrected RGB output.
 
-### 5.6 ISP self-tests
+### 6.6 ISP self-tests
 
 The application contains self-tests for demosaic, AWB, CCM and gamma. The submission evidence includes the captured self-test output from the project run.
 
-## 6. Camera controls
+## 7. Camera controls
 
 The application queries and reports the camera's `ControlInfoMap`. It applies a control only when the selected virtual camera advertises that control.
 
@@ -158,9 +170,9 @@ The tested virtual pipeline exposed a restricted set of controls. `FrameDuration
 
 This is a limitation of the virtual source, not evidence that those controls were implemented by the virtual camera.
 
-## 7. Encoded output and snapshots
+## 8. Encoded output and snapshots
 
-The application publishes processed RGB frames to a GStreamer pipeline. The pipeline converts frames to an encoder-compatible format, encodes them as JPEG, packetises them as RTP/JPEG and serves them through a GStreamer RTSP server.
+The application publishes packed RGB24 frames to GStreamer appsrc. The current pipeline has a bounded downstream-leaky queue, `videoconvert n-threads=4`, full-range I420 caps, `jpegenc quality=80`, and `rtpjpegpay`; the RTSP server serves the resulting MJPEG/RTP stream.
 
 The tested endpoint was:
 
@@ -168,7 +180,7 @@ The tested endpoint was:
 rtsp://192.168.64.2:8554/isp
 ```
 
-The stream was received and played on the host. FFprobe reported:
+The stream was received and played on the host. FFprobe reported (the stream metadata check predates or is independent of the current throughput benchmark):
 
 - MJPEG Baseline;
 - 1920×1080;
@@ -182,7 +194,7 @@ The advertised stream frame rate is not the measured application processing thro
 
 The application supports a snapshot trigger using `SIGUSR1` and writes PNG and JPEG snapshots. PNG creation was tested successfully; the repository includes a processed JPEG evidence image.
 
-## 8. systemd integration
+## 9. systemd integration
 
 The application is packaged in the Yocto image with a systemd service unit. The service is enabled for startup and invokes the application in continuous mode.
 
@@ -194,11 +206,44 @@ systemctl status isp-app.service --no-pager
 journalctl -u isp-app.service -b --no-pager
 ```
 
-## 9. Validation and measured results
+## 10. Validation and measured results
 
 The repository's `evidence/` directory contains the available build, boot, camera, ISP, RTSP and stability screenshots and text outputs.
 
-### 9.1 Ten-minute stability run
+### 10.1 Ingestion-separated performance run (Q80)
+
+The final performance configuration was measured for 180.335 seconds in QEMU. The RTSP pipeline used four-thread `videoconvert`, I420, and `jpegenc quality=80`.
+
+| Metric | Result |
+|---|---:|
+| Runtime | 180.335 s |
+| ISP-processed frames | 1,260 |
+| ISP average throughput | 6.987 FPS |
+| appsrc accepted frames | 1,249 |
+| appsrc accepted throughput | 6.926 FPS |
+| GStreamer queue output frames | 1,189 |
+| Queue output throughput | 6.593 FPS |
+| NV12 → RGB average | 104.082 ms |
+| RGB → synthetic Bayer average | 5.983 ms |
+| Fused BLC + AWB average | 71.973 ms |
+| Demosaic average | 24.413 ms |
+| Fused CCM + Gamma average | 33.936 ms |
+| `videoconvert` average / p95 | 55.054 / 70.469 ms |
+| `jpegenc` average / p95 | 91.219 / 152.942 ms |
+| Capture-completion-to-output avg / p95 | 393.383 / 514.124 ms |
+| App RGB queue wait average | 133.958 ms |
+| Callback-to-ingestion queue wait avg / p95 | 14.417 / 79.554 ms |
+| DMA-BUF sync START average | 0.034 ms |
+| DMA-BUF sync END average | 0.096 ms |
+| Request reuse/requeue average | 0.264 ms |
+| App queue stale-frame drops | 83 |
+| appsrc allocation/copy/push failures | 0 / 0 / 0 |
+
+The four camera FrameBuffers and four-slot application RGB pool were used; the application ready queue's maximum depth was two. Request-completion interval averaged 133.695 ms. The output rate is measured throughput and does not imply 30-fps processing.
+
+### 10.2 Historical pre-ingestion-separation ten-minute stability run
+
+
 
 The completed finite run recorded:
 
@@ -210,7 +255,7 @@ The completed finite run recorded:
 
 The measured application throughput is lower than the configured/advertised 30 fps stream rate. The QEMU result is not representative of physical Raspberry Pi performance.
 
-### 9.2 Memory observations
+### 10.3 Memory observations
 
 The recorded memory observations were:
 
@@ -222,11 +267,11 @@ The recorded memory observations were:
 
 Memory remained stable during the sampled observation period. This is an observed result, not a formal proof of the absence of memory leaks.
 
-### 9.3 Separate RTSP receiver observation
+### 10.4 Separate RTSP receiver observation
 
 A separate RTSP receiver test observed approximately 2.75 decoded FPS over 30.18 seconds. This is a receiver-side measurement and must not be conflated with the application's 1.48181 FPS result from the 600.615-second run.
 
-### 9.4 Other validation
+### 10.5 Other validation
 
 The available evidence includes:
 
@@ -240,7 +285,7 @@ The available evidence includes:
 
 CPU average utilisation and per-stage ISP timings were not established in the recorded measurements and are not claimed here.
 
-## 10. V4L2 userspace compliance
+## 11. V4L2 userspace compliance
 
 The application source was checked for V4L2 userspace headers, `VIDIOC_*` calls and `v4l2-ctl` references. The evidence is recorded in:
 
@@ -250,7 +295,13 @@ evidence/07-compliance/v4l2-check.txt
 
 The intended application design uses libcamera's C++ API rather than direct V4L2 userspace calls.
 
-## 11. Trade-offs and limitations
+## 12. Performance decision and benchmark interpretation
+
+Quality 80 was retained after a controlled comparison with quality 85 using the same four-thread converter and I420 pipeline. In the earlier three-minute Q85 run, RTSP queue output was about 6.09 FPS and JPEG sink-to-src average was about 99.87 ms. The three-minute Q80 run measured about 6.59 FPS and 91.22 ms respectively. These are separate QEMU runs, so run-to-run scheduler variation is possible; the Q80 result was also consistent with a preceding 60-second trial.
+
+The JPEG and converter pad-probe values are sink-to-src elapsed times, not isolated CPU execution times. ISP stage timing summaries may include work performed concurrently by persistent row workers; they should not be interpreted as a simple serial sum or a CPU utilization measurement.
+
+## 13. Trade-offs and limitations
 
 1. **Virtual source rather than physical sensor:** Track Q uses libcamera's virtual pipeline. It does not validate CSI sensor bring-up or physical camera behaviour.
 2. **Synthetic Bayer:** The virtual pipeline supplies NV12, so the application constructs an RGGB mosaic from converted image data before demosaic and subsequent ISP stages.
@@ -260,7 +311,7 @@ The intended application design uses libcamera's C++ API rather than direct V4L2
 6. **No end-to-end zero-copy claim:** Format conversions and ISP stages transform pixel data and require output buffers.
 7. **Upstream revision locking:** The current KAS file uses Scarthgap branch names rather than immutable commit pins. A future fresh build can fetch different upstream commits as those branches move.
 
-## 12. Reproduction instructions
+## 14. Reproduction instructions
 
 The source repository is public:
 
@@ -287,7 +338,7 @@ chmod +x run-qemu.sh
 
 The launcher and KAS configuration in the repository are the authoritative source for the exact build and QEMU arguments.
 
-## 13. Further work
+## 15. Further work
 
 - Pin external layer commits with a KAS lockfile to make future builds more deterministic.
 - Profile and optimise the software ISP stages, including NEON or multithreading, and report measured before/after results.
